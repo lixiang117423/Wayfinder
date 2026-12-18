@@ -501,11 +501,6 @@ private struct QuickAccessRowView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
-            if fav.iconColor != .default && !isHovered {
-                Circle()
-                    .fill(resolvedIconColor.opacity(0.85))
-                    .frame(width: 6, height: 6)
-            }
             if isHovered {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 10))

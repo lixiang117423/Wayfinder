@@ -2,6 +2,11 @@
 
 All notable changes to **Wayfinder** are documented in this file.
 
+## [Unreleased]
+
+### Changed
+- Removed redundant trailing color dot on colored Quick Access sidebar rows while keeping colored folder icons and selection tints.
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
