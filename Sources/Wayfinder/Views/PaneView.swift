@@ -1,0 +1,1299 @@
+// 窗格主视图：修复左右双栏自由拖放（支持多选跨栏移动/复制）、右键首项「复制路径」、全界面中英文双语、三模式搜索与分组列表
+
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+import WayfinderCore
+
+/// 仅对文件夹挂载拖放目标（普通文件行不拦截拖放，使跨窗格拖放可落在对侧窗格任意位置）
+private struct ConditionalFolderDropModifier: ViewModifier {
+    let isFolder: Bool
+    @Binding var isDropTarget: Bool
+    let onDropURLs: ([URL]) -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isFolder {
+            content.dropDestination(for: URL.self) { urls, _ in
+                guard !urls.isEmpty else { return false }
+                onDropURLs(urls)
+                return true
+            } isTargeted: { targeted in
+                isDropTarget = targeted
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// 单个文件浏览窗格
+public struct PaneView: View {
+    @ObservedObject var pane: PaneState
+    @ObservedObject var store: WorkspaceStore
+
+    public init(pane: PaneState, store: WorkspaceStore) {
+        self.pane = pane
+        self.store = store
+    }
+
+    private var isActive: Bool {
+        store.activePaneSide == pane.side
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            tabBar
+            Divider()
+            TabContentView(
+                pane: pane,
+                tab: pane.activeTab,
+                store: store,
+                isActive: isActive
+            )
+        }
+        .background(Color(nsColor: .textBackgroundColor))
+        .overlay(
+            Rectangle()
+                .stroke(
+                    isActive && store.isDualPane ? Color.accentColor.opacity(0.65) : Color.clear,
+                    lineWidth: 1.5
+                )
+                .allowsHitTesting(false)
+        )
+        .simultaneousGesture(
+            TapGesture().onEnded {
+                store.activatePane(pane.side)
+            }
+        )
+    }
+
+    // MARK: - 多标签条
+
+    private var tabBar: some View {
+        HStack(spacing: 0) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(pane.tabs) { tab in
+                        let selected = (tab.id == pane.activeTabID)
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                            Text(tab.title)
+                                .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                                .foregroundStyle(selected ? .primary : .secondary)
+                                .lineLimit(1)
+                                .frame(maxWidth: 140, alignment: .leading)
+                            if pane.tabs.count > 1 {
+                                Button {
+                                    store.activatePane(pane.side)
+                                    pane.closeTab(tab.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 8.5, weight: .bold))
+                                        .foregroundStyle(.secondary)
+                                        .frame(width: 14, height: 14)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? Color(nsColor: .textBackgroundColor) : Color.clear)
+                                .shadow(color: selected ? Color.black.opacity(0.08) : .clear, radius: 1, y: 0.5)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(selected ? Color.primary.opacity(0.12) : Color.clear, lineWidth: 0.6)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            store.activatePane(pane.side)
+                            pane.selectTab(tab.id)
+                        }
+                        .contextMenu {
+                            Button(store.t("复制标签页", "Duplicate Tab")) { pane.addTab(at: tab.currentURL) }
+                            if pane.tabs.count > 1 {
+                                Button(store.t("关闭标签页", "Close Tab")) { pane.closeTab(tab.id) }
+                                Button(store.t("关闭其他标签页", "Close Other Tabs")) { pane.closeOtherTabs(keeping: tab.id) }
+                            }
+                            if store.canReopenClosedTab {
+                                Divider()
+                                Button(store.t("恢复已关闭标签 (Cmd+Shift+T)", "Reopen Closed Tab (Cmd+Shift+T)")) {
+                                    store.reopenClosedTab()
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+            }
+
+            Button {
+                store.activatePane(pane.side)
+                pane.addTab()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(store.t("新建标签页 (Cmd+T)", "New Tab (Cmd+T)"))
+            .padding(.trailing, 4)
+        }
+        .background(
+            isActive ? Color(nsColor: .windowBackgroundColor) : Color(nsColor: .windowBackgroundColor).opacity(0.6)
+        )
+    }
+}
+
+/// 单个标签页的内容区域
+private struct TabContentView: View {
+    @ObservedObject var pane: PaneState
+    @ObservedObject var tab: TabState
+    @ObservedObject var store: WorkspaceStore
+    let isActive: Bool
+
+    @FocusState private var isSearchFocused: Bool
+    @State private var isDropTargeted = false
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
+
+    private var showFilterChipBar: Bool {
+        isSearchFocused || !tab.filterQuery.isEmpty || tab.quickFilter != .all || tab.activeTagFilter != nil
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            navigationAndSearchBar
+            if showFilterChipBar {
+                quickFilterBar
+            }
+            Divider()
+
+            ZStack(alignment: .top) {
+                if let error = tab.errorMessage {
+                    errorBanner(error)
+                } else {
+                    contentBody
+                }
+
+                if isDropTargeted {
+                    let isCopy = NSEvent.modifierFlags.contains(.option)
+                    HStack(spacing: 6) {
+                        Image(systemName: isCopy ? "plus.circle.fill" : "arrow.down.circle.fill")
+                            .foregroundStyle(Color.accentColor)
+                        Text(
+                            isCopy
+                                ? store.t("松手复制到「\(tab.title)」", "Drop to copy into \"\(tab.title)\"")
+                                : store.t("松手移动到「\(tab.title)」（按住 Option 复制）", "Drop to move into \"\(tab.title)\" (Hold Option to copy)")
+                        )
+                        .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(Color.accentColor.opacity(0.6), lineWidth: 1))
+                    .shadow(color: Color.black.opacity(0.12), radius: 6, y: 2)
+                    .padding(.top, 8)
+                    .allowsHitTesting(false)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(isDropTargeted ? Color.accentColor : Color.clear, lineWidth: 2)
+                    .allowsHitTesting(false)
+            )
+            // 使用原生 SwiftUI dropDestination(for: URL.self)，跨窗格与外部拖放 100% 可达
+            .dropDestination(for: URL.self) { urls, _ in
+                guard !urls.isEmpty else { return false }
+                let isOption = NSEvent.modifierFlags.contains(.option)
+                store.handleDroppedURLs(urls, into: tab.currentURL, copy: isOption)
+                return true
+            } isTargeted: { targeted in
+                isDropTargeted = targeted
+            }
+
+            Divider()
+            statusBar
+        }
+        .onChange(of: store.focusSearchBarTrigger) { _, _ in
+            if isActive {
+                DispatchQueue.main.async {
+                    isSearchFocused = true
+                }
+            }
+        }
+        .onChange(of: tab.filterQuery) { _, _ in
+            if tab.searchScope != .currentFolder {
+                tab.triggerSearchIfNeeded()
+            }
+        }
+        .onChange(of: tab.searchScope) { _, _ in
+            tab.triggerSearchIfNeeded()
+        }
+    }
+
+    // MARK: - 导航、地址栏与三模式搜索栏
+
+    private var navigationAndSearchBar: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 2) {
+                navIconButton("chevron.left", enabled: tab.canGoBack, help: store.t("后退 (Cmd+[)", "Back (Cmd+[)")) {
+                    store.activatePane(pane.side)
+                    tab.goBack()
+                }
+                .contextMenu {
+                    if tab.historyIndex > 0 {
+                        ForEach((0..<tab.historyIndex).reversed(), id: \.self) { idx in
+                            Button(tab.history[idx].lastPathComponent) {
+                                tab.jumpHistory(to: idx)
+                            }
+                        }
+                    }
+                }
+
+                navIconButton("chevron.right", enabled: tab.canGoForward, help: store.t("前进 (Cmd+])", "Forward (Cmd+])")) {
+                    store.activatePane(pane.side)
+                    tab.goForward()
+                }
+                .contextMenu {
+                    if tab.historyIndex < tab.history.count - 1 {
+                        ForEach((tab.historyIndex + 1)..<tab.history.count, id: \.self) { idx in
+                            Button(tab.history[idx].lastPathComponent) {
+                                tab.jumpHistory(to: idx)
+                            }
+                        }
+                    }
+                }
+
+                navIconButton("chevron.up", enabled: tab.canGoUp, help: store.t("返回上一层 (Cmd+Up 或双击空白处)", "Enclosing Folder (Cmd+Up or Double-click empty)")) {
+                    store.activatePane(pane.side)
+                    tab.goUp()
+                }
+            }
+
+            PathBarView(tab: tab, store: store, isActivePane: isActive)
+                .frame(maxWidth: .infinity)
+
+            HStack(spacing: 4) {
+                Image(systemName: tab.isSearching ? "hourglass" : "magnifyingglass")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField(L10n.searchPlaceholder(tab.searchScope, lang: store.lang), text: $tab.filterQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .focused($isSearchFocused)
+                    .frame(minWidth: 90, idealWidth: 132, maxWidth: 180)
+                    .onExitCommand {
+                        tab.filterQuery = ""
+                        tab.quickFilter = .all
+                        isSearchFocused = false
+                        QuickLookCoordinator.shared.claimFocus()
+                    }
+                if !tab.filterQuery.isEmpty {
+                    Button {
+                        tab.filterQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                Menu {
+                    ForEach(SearchScope.allCases, id: \.self) { scope in
+                        Button {
+                            tab.searchScope = scope
+                        } label: {
+                            HStack {
+                                Text(L10n.searchScopeTitle(scope, lang: store.lang))
+                                if tab.searchScope == scope {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Text(L10n.searchScopeBadge(tab.searchScope, lang: store.lang))
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(tab.searchScope == .currentFolder ? Color.secondary : Color.accentColor)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(tab.searchScope == .currentFolder ? Color.primary.opacity(0.06) : Color.accentColor.opacity(0.15))
+                        )
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help(store.t("切换搜索范围：当前目录 / 子目录递归 / Spotlight", "Search Scope: Current Folder / Subfolders / Spotlight"))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(isSearchFocused ? Color.accentColor : Color.primary.opacity(0.1), lineWidth: isSearchFocused ? 1.3 : 0.8)
+            )
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.5))
+    }
+
+    private var quickFilterBar: some View {
+        HStack(spacing: 6) {
+            ForEach(QuickFilterKind.allCases, id: \.self) { kind in
+                let active = (tab.quickFilter == kind)
+                Button {
+                    tab.quickFilter = kind
+                } label: {
+                    Text(L10n.quickFilterTitle(kind, lang: store.lang))
+                        .font(.system(size: 10.5, weight: active ? .semibold : .regular))
+                        .foregroundStyle(active ? Color.white : Color.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(active ? Color.accentColor : Color.primary.opacity(0.06))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            if let tag = tab.activeTagFilter {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(finderTagSwiftUIColor(FinderTag.inferredColorIndex(for: tag)))
+                        .frame(width: 7, height: 7)
+                    Text("\(store.t("标签", "Tag")): \(L10n.tagDisplayName(tag, lang: store.lang))")
+                        .font(.system(size: 10.5, weight: .medium))
+                    Button {
+                        tab.activeTagFilter = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(Color.accentColor.opacity(0.16)))
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 5)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.5))
+    }
+
+    private func navIconButton(_ icon: String, enabled: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(enabled ? Color.primary : Color.secondary.opacity(0.35))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .help(help)
+    }
+
+    // MARK: - 主列表或网格视图
+
+    @ViewBuilder
+    private var contentBody: some View {
+        let items = tab.displayedItems
+        if items.isEmpty {
+            emptyStateView
+        } else if tab.viewMode == .list {
+            listView(items: items)
+        } else {
+            gridView(items: items)
+        }
+    }
+
+    private var emptyStateView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: tab.filterQuery.isEmpty ? "folder" : "magnifyingglass")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(.tertiary)
+            Text(tab.filterQuery.isEmpty
+                 ? store.t("此文件夹为空", "This folder is empty")
+                 : store.t("没有匹配的项目", "No matching items"))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+            if tab.canGoUp && store.preferences.doubleClickEmptyGoesUp {
+                Text(store.t("双击空白处返回上一层", "Double-click empty area to go up"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            }
+            if !tab.filterQuery.isEmpty && tab.searchScope == .currentFolder {
+                HStack(spacing: 12) {
+                    Button(store.t("在子目录中搜索", "Search in Subfolders")) {
+                        tab.searchScope = .subfolders
+                    }
+                    .buttonStyle(.link)
+                    Button(store.t("用 Spotlight 搜索", "Search with Spotlight")) {
+                        tab.searchScope = .spotlight
+                    }
+                    .buttonStyle(.link)
+                }
+                .font(.system(size: 12))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { handleEmptyAreaDoubleClick() }
+        .onTapGesture { handleEmptyAreaSingleClick() }
+        .contextMenu { backgroundContextMenu }
+    }
+
+    private var emptySpaceClickLayer: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { handleEmptyAreaDoubleClick() }
+            .onTapGesture { handleEmptyAreaSingleClick() }
+    }
+
+    private func handleEmptyAreaSingleClick() {
+        QuickLookCoordinator.shared.claimFocus()
+        store.activatePane(pane.side)
+        tab.selectedIDs.removeAll()
+        tab.lastSelectedID = nil
+    }
+
+    private func handleEmptyAreaDoubleClick() {
+        QuickLookCoordinator.shared.claimFocus()
+        store.activatePane(pane.side)
+        if store.preferences.doubleClickEmptyGoesUp && tab.canGoUp {
+            tab.goUp()
+        }
+    }
+
+    private func listView(items: [FileItem]) -> some View {
+        let sections = tab.groupedSections
+        let isGrouped = (tab.groupKey != .none)
+        let treeRows = tab.flattenedTreeRows
+        let isTreeMode = !isGrouped && tab.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let selectionOrderItems = isTreeMode ? treeRows.map(\.item) : items
+
+        return VStack(spacing: 0) {
+            listHeader
+            Divider()
+            GeometryReader { geo in
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        ZStack(alignment: .topLeading) {
+                            emptySpaceClickLayer
+                                .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+
+                            LazyVStack(spacing: 0) {
+                                if isTreeMode {
+                                    ForEach(Array(treeRows.enumerated()), id: \.element.id) { index, row in
+                                        let item = row.item
+                                        FileRowView(
+                                            item: item,
+                                            displayName: displayName(for: item),
+                                            depth: row.depth,
+                                            isExpanded: row.isExpanded,
+                                            showDisclosureColumn: true,
+                                            index: index,
+                                            isSelected: tab.selectedIDs.contains(item.id),
+                                            isCut: store.isItemCut(item.url),
+                                            isActivePane: isActive,
+                                            folderSize: tab.folderSizes[item.url],
+                                            formattedDate: item.modificationDate.map { Self.dateFormatter.string(from: $0) } ?? "--",
+                                            onSelect: { modifiers in
+                                                handleSelection(item: item, items: selectionOrderItems, modifiers: modifiers)
+                                            },
+                                            onDoubleClick: {
+                                                store.openItem(item, in: pane)
+                                            },
+                                            onToggleExpand: { recursive in
+                                                QuickLookCoordinator.shared.claimFocus()
+                                                store.activatePane(pane.side)
+                                                withAnimation(.easeInOut(duration: 0.14)) {
+                                                    tab.toggleFolderExpansion(item, recursive: recursive)
+                                                }
+                                            },
+                                            onBeginDrag: {
+                                                _ = store.beginInternalDrag(for: item, in: tab)
+                                                return item.url
+                                            },
+                                            onDropURLsIntoFolder: { urls in
+                                                let isOption = NSEvent.modifierFlags.contains(.option)
+                                                store.handleDroppedURLs(urls, into: item.url, copy: isOption)
+                                            }
+                                        )
+                                        .id(item.id)
+                                        .contextMenu {
+                                            itemContextMenu(for: item)
+                                        }
+                                    }
+                                } else {
+                                    ForEach(sections) { section in
+                                        if isGrouped {
+                                            groupHeaderView(section)
+                                        }
+
+                                        if !isGrouped || !tab.collapsedGroupIDs.contains(section.id) {
+                                            ForEach(Array(section.items.enumerated()), id: \.element.id) { index, item in
+                                                FileRowView(
+                                                    item: item,
+                                                    displayName: displayName(for: item),
+                                                    depth: 0,
+                                                    isExpanded: false,
+                                                    showDisclosureColumn: false,
+                                                    index: index,
+                                                    isSelected: tab.selectedIDs.contains(item.id),
+                                                    isCut: store.isItemCut(item.url),
+                                                    isActivePane: isActive,
+                                                    folderSize: tab.folderSizes[item.url],
+                                                    formattedDate: item.modificationDate.map { Self.dateFormatter.string(from: $0) } ?? "--",
+                                                    onSelect: { modifiers in
+                                                        handleSelection(item: item, items: selectionOrderItems, modifiers: modifiers)
+                                                    },
+                                                    onDoubleClick: {
+                                                        store.openItem(item, in: pane)
+                                                    },
+                                                    onToggleExpand: { _ in },
+                                                    onBeginDrag: {
+                                                        _ = store.beginInternalDrag(for: item, in: tab)
+                                                        return item.url
+                                                    },
+                                                    onDropURLsIntoFolder: { urls in
+                                                        let isOption = NSEvent.modifierFlags.contains(.option)
+                                                        store.handleDroppedURLs(urls, into: item.url, copy: isOption)
+                                                    }
+                                                )
+                                                .id(item.id)
+                                                .contextMenu {
+                                                    itemContextMenu(for: item)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                emptySpaceClickLayer
+                                    .frame(maxWidth: .infinity, minHeight: 64)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .onChange(of: tab.lastSelectedID) { _, newValue in
+                        if let newValue {
+                            proxy.scrollTo(newValue, anchor: nil)
+                        }
+                    }
+                    .contextMenu {
+                        backgroundContextMenu
+                    }
+                }
+            }
+        }
+    }
+
+    private func groupHeaderView(_ section: FileGroupSection) -> some View {
+        let collapsed = tab.collapsedGroupIDs.contains(section.id)
+        return Button {
+            tab.toggleGroupCollapsed(section.id)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12)
+                Text(L10n.groupSectionTitle(section.title, lang: store.lang))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.primary)
+                Text("(\(section.items.count))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 1)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var listHeader: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                sortHeaderButton(title: L10n.sortTitle(.name, lang: store.lang), field: .name, alignment: .leading)
+                if !tab.expandedFolderURLs.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            tab.collapseAllFolders()
+                        }
+                    } label: {
+                        Label(store.t("全部收起", "Collapse All"), systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.t("收起所有已展开的文件夹", "Collapse all expanded folders"))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            sortHeaderButton(title: L10n.sortTitle(.dateModified, lang: store.lang), field: .dateModified, alignment: .leading)
+                .frame(width: 122, alignment: .leading)
+            sortHeaderButton(title: L10n.sortTitle(.size, lang: store.lang), field: .size, alignment: .trailing)
+                .frame(width: 78, alignment: .trailing)
+            sortHeaderButton(title: L10n.sortTitle(.kind, lang: store.lang), field: .kind, alignment: .leading)
+                .frame(width: 108, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+    }
+
+    private func sortHeaderButton(title: String, field: SortField, alignment: Alignment) -> some View {
+        Button {
+            store.activatePane(pane.side)
+            tab.setSort(field: field)
+        } label: {
+            HStack(spacing: 3) {
+                if alignment == .trailing { Spacer(minLength: 0) }
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tab.sortConfig.field == field ? .primary : .secondary)
+                if tab.sortConfig.field == field {
+                    Image(systemName: tab.sortConfig.ascending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                if alignment == .leading { Spacer(minLength: 0) }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func gridView(items: [FileItem]) -> some View {
+        let columns = [GridItem(.adaptive(minimum: 104, maximum: 128), spacing: 10)]
+        return GeometryReader { geo in
+            ScrollView {
+                ZStack(alignment: .topLeading) {
+                    emptySpaceClickLayer
+                        .frame(minWidth: geo.size.width, minHeight: geo.size.height)
+
+                    VStack(spacing: 0) {
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(items) { item in
+                                GridTileView(
+                                    item: item,
+                                    displayName: displayName(for: item),
+                                    isSelected: tab.selectedIDs.contains(item.id),
+                                    isCut: store.isItemCut(item.url),
+                                    isActivePane: isActive,
+                                    onSelect: { modifiers in
+                                        handleSelection(item: item, items: items, modifiers: modifiers)
+                                    },
+                                    onDoubleClick: {
+                                        store.openItem(item, in: pane)
+                                    },
+                                    onBeginDrag: {
+                                        _ = store.beginInternalDrag(for: item, in: tab)
+                                        return item.url
+                                    },
+                                    onDropURLsIntoFolder: { urls in
+                                        let isOption = NSEvent.modifierFlags.contains(.option)
+                                        store.handleDroppedURLs(urls, into: item.url, copy: isOption)
+                                    }
+                                )
+                                .contextMenu {
+                                    itemContextMenu(for: item)
+                                }
+                            }
+                        }
+                        .padding(12)
+
+                        emptySpaceClickLayer
+                            .frame(maxWidth: .infinity, minHeight: 64)
+                    }
+                }
+            }
+            .contextMenu {
+                backgroundContextMenu
+            }
+        }
+    }
+
+    private func displayName(for item: FileItem) -> String {
+        if store.preferences.showFileExtensions || item.isBrowsableFolder || item.fileExtension.isEmpty {
+            return item.name
+        }
+        return (item.name as NSString).deletingPathExtension
+    }
+
+    // MARK: - 右键菜单（首项直接为「复制路径」，无需进子菜单）
+
+    private func isArchive(_ item: FileItem) -> Bool {
+        SystemIntegrationService.isSupportedArchive(item.url)
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for item: FileItem) -> some View {
+        // 第一选项：直接一键复制路径（POSIX），无需展开子菜单
+        Button(store.t("复制路径 (Cmd+Shift+C)", "Copy Path (Cmd+Shift+C)")) {
+            ensureSelectedForContextAction(item)
+            store.copySelectedPaths(style: .posix)
+        }
+
+        Divider()
+
+        Button(store.t("打开 (Cmd+O)", "Open (Cmd+O)")) {
+            store.openItem(item, in: pane)
+        }
+        if item.isBrowsableFolder {
+            let expanded = tab.expandedFolderURLs.contains(item.url.standardizedFileURL)
+            Button(expanded ? store.t("收起子目录 (←)", "Collapse Folder (←)") : store.t("展开子目录 (→)", "Expand Folder (→)")) {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    tab.toggleFolderExpansion(item)
+                }
+            }
+            Button(store.t("在新标签页中打开", "Open in New Tab")) { store.openInNewTab(item.url, side: pane.side) }
+            Button(store.t("在对侧窗格中打开", "Open in Opposite Pane")) { store.openInNewTab(item.url, side: pane.side.opposite) }
+        }
+        Button(store.t("用 \(store.preferences.preferredEditorApp) 打开", "Open in \(store.preferences.preferredEditorApp)")) {
+            store.openInEditor(item.url)
+        }
+        Button(store.t("快速预览 (空格)", "Quick Look (Space)")) {
+            ensureSelectedForContextAction(item)
+            store.toggleQuickLook()
+        }
+        Button(store.t("隔空投送 (AirDrop)", "Share via AirDrop")) {
+            ensureSelectedForContextAction(item)
+            store.shareSelectedViaAirDrop()
+        }
+
+        Divider()
+
+        Button(store.t("剪切 (Cmd+X)", "Cut (Cmd+X)")) {
+            ensureSelectedForContextAction(item)
+            store.cutSelected()
+        }
+        Button(store.t("复制 (Cmd+C)", "Copy (Cmd+C)")) {
+            ensureSelectedForContextAction(item)
+            store.copySelected()
+        }
+        if store.clipboard != nil {
+            Button(store.t("粘贴到此 (Cmd+V)", "Paste Here (Cmd+V)")) {
+                store.activatePane(pane.side)
+                store.pasteIntoActiveTab()
+            }
+        }
+        if store.isDualPane {
+            Button(store.t("复制到对侧窗格 (F5)", "Copy to Opposite Pane (F5)")) {
+                ensureSelectedForContextAction(item)
+                store.copySelectedToOtherPane()
+            }
+            Button(store.t("移动到对侧窗格 (F6)", "Move to Opposite Pane (F6)")) {
+                ensureSelectedForContextAction(item)
+                store.moveSelectedToOtherPane()
+            }
+        }
+
+        Divider()
+
+        Button(store.t("重命名 (回车 / F2)", "Rename (Return / F2)")) {
+            ensureSelectedForContextAction(item)
+            store.beginRenameSelected()
+        }
+        if tab.selectedItems.count >= 2 {
+            Button(store.t("批量重命名 \(tab.selectedItems.count) 项... (Cmd+Shift+R)", "Batch Rename \(tab.selectedItems.count) Items... (Cmd+Shift+R)")) {
+                store.beginBatchRename()
+            }
+        }
+        Button(store.t("创建副本 (Cmd+D)", "Duplicate (Cmd+D)")) {
+            ensureSelectedForContextAction(item)
+            store.duplicateSelected()
+        }
+        Button(store.t("创建符号链接", "Create Symlink")) {
+            ensureSelectedForContextAction(item)
+            store.createSymlinkForSelected()
+        }
+
+        Menu(store.t("压缩与解压", "Archive")) {
+            Button(store.t("压缩为 ZIP", "Compress to ZIP")) {
+                ensureSelectedForContextAction(item)
+                store.compressSelected()
+            }
+            if isArchive(item) {
+                Button(store.t("原地解压", "Extract Here")) {
+                    store.extractArchive(item)
+                }
+            }
+        }
+
+        Menu(store.t("标签", "Tags")) {
+            ForEach(FinderTag.standardTags) { tag in
+                let hasTag = item.tags.contains(where: { $0.name.caseInsensitiveCompare(tag.name) == .orderedSame })
+                Button {
+                    ensureSelectedForContextAction(item)
+                    store.toggleFinderTag(tag.name, on: tab.selectedItems)
+                } label: {
+                    HStack {
+                        Text(L10n.tagDisplayName(tag.name, lang: store.lang))
+                        if hasTag { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+
+        if item.isBrowsableFolder {
+            Divider()
+            Button(store.t("计算文件夹大小", "Calculate Folder Size")) { tab.calculateSingleFolderSize(for: item) }
+            Button(store.t("固定到快速访问", "Pin to Quick Access")) { store.pinToFavorites(item.url) }
+        }
+
+        Divider()
+
+        Menu(store.t("更多路径格式", "More Path Formats")) {
+            Button(store.t("复制 Shell 引号路径", "Shell-Quoted Path")) {
+                ensureSelectedForContextAction(item)
+                store.copySelectedPaths(style: .shellQuoted)
+            }
+            Button("file:// URL") {
+                ensureSelectedForContextAction(item)
+                store.copySelectedPaths(style: .fileURL)
+            }
+        }
+        Button(store.t("在 \(store.preferences.preferredTerminalApp) 中打开", "Open in \(store.preferences.preferredTerminalApp)")) {
+            store.openInTerminal(item.isBrowsableFolder ? item.url : item.url.deletingLastPathComponent())
+        }
+        Button(store.t("在访达中显示", "Reveal in Finder")) {
+            store.revealInFinder([item.url])
+        }
+
+        Divider()
+
+        Button(store.t("移到废纸篓 (Cmd+Backspace)", "Move to Trash (Cmd+Backspace)"), role: .destructive) {
+            ensureSelectedForContextAction(item)
+            store.moveSelectedToTrash()
+        }
+    }
+
+    @ViewBuilder
+    private var backgroundContextMenu: some View {
+        // 空白处右键首项同样直接为「复制当前目录路径」
+        Button(store.t("复制当前目录路径", "Copy Current Folder Path")) {
+            store.copyPath(tab.currentURL)
+        }
+        Divider()
+        Button(store.t("新建文件夹 (Cmd+Shift+N)", "New Folder (Cmd+Shift+N)")) {
+            store.activatePane(pane.side)
+            store.isShowingNewFolderSheet = true
+        }
+        Menu(store.t("新建文件", "New File")) {
+            ForEach(NewFileTemplate.allCases, id: \.self) { template in
+                Button(L10n.templateTitle(template, lang: store.lang)) {
+                    store.activatePane(pane.side)
+                    store.createNewFile(template: template)
+                }
+            }
+        }
+        if store.clipboard != nil {
+            Button(store.t("粘贴 (Cmd+V)", "Paste (Cmd+V)")) {
+                store.activatePane(pane.side)
+                store.pasteIntoActiveTab()
+            }
+        }
+        if store.undoStack.canUndo {
+            Button(store.t("撤销上一步操作 (Cmd+Z)", "Undo (Cmd+Z)")) {
+                store.performUndo()
+            }
+        }
+        Divider()
+        Menu(store.t("分组方式", "Group By")) {
+            ForEach(GroupKey.allCases, id: \.self) { key in
+                Button {
+                    tab.setGroupKey(key)
+                } label: {
+                    HStack {
+                        Text(L10n.groupTitle(key, lang: store.lang))
+                        if tab.groupKey == key { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        }
+        Button(store.t("刷新 (Cmd+R)", "Refresh (Cmd+R)")) { tab.reload() }
+        Button(tab.showHiddenFiles ? store.t("隐藏隐藏文件", "Hide Hidden Files") : store.t("显示隐藏文件", "Show Hidden Files")) {
+            tab.toggleHiddenFiles()
+        }
+        Button(tab.sortConfig.foldersFirst ? store.t("取消文件夹置顶", "Disable Folders First") : store.t("保持文件夹置顶", "Keep Folders on Top")) {
+            tab.toggleFoldersFirst()
+        }
+        Divider()
+        Button(store.t("在 \(store.preferences.preferredTerminalApp) 中打开", "Open in \(store.preferences.preferredTerminalApp)")) {
+            store.openInTerminal(tab.currentURL)
+        }
+        Button(store.t("在 \(store.preferences.preferredEditorApp) 中打开", "Open in \(store.preferences.preferredEditorApp)")) {
+            store.openInEditor(tab.currentURL)
+        }
+        Button(store.t("在访达中显示", "Reveal in Finder")) { store.revealInFinder([tab.currentURL]) }
+    }
+
+    // MARK: - 底部状态栏
+
+    private var statusBar: some View {
+        HStack(spacing: 12) {
+            let totalCount = tab.displayedItems.count
+            let selected = tab.selectedItems
+            Text(store.t("\(totalCount) 项", "\(totalCount) item\(totalCount == 1 ? "" : "s")"))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            if !selected.isEmpty {
+                let knownBytes = selected.reduce(Int64(0)) { acc, item in
+                    acc + (item.fileSize ?? tab.folderSizes[item.url]?.totalBytes ?? 0)
+                }
+                let sizeLabel = knownBytes > 0 ? " (\(ByteFormatters.format(knownBytes)))" : ""
+                Text(store.t("已选 \(selected.count) 项\(sizeLabel)", "\(selected.count) selected\(sizeLabel)"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+            }
+
+            if let clip = store.clipboard, clip.operation == .cut {
+                Label(store.t("已剪切: \(clip.urls.count)", "Cut: \(clip.urls.count)"), systemImage: "scissors")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.orange)
+            }
+
+            Spacer()
+
+            if !store.tasks.isEmpty && isActive {
+                let activeTasks = store.tasks.filter { !$0.isCompleted }
+                Button {
+                    store.isShowingTaskPopover.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: activeTasks.isEmpty ? "checkmark.circle" : "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10.5))
+                        Text(activeTasks.isEmpty
+                             ? store.t("任务 (\(store.tasks.count))", "Tasks (\(store.tasks.count))")
+                             : store.t("进行中 (\(activeTasks.count))", "Running (\(activeTasks.count))"))
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundStyle(activeTasks.isEmpty ? Color.secondary : Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $store.isShowingTaskPopover, arrowEdge: .top) {
+                    TaskPanelPopoverView(store: store)
+                }
+            }
+
+            if let avail = tab.availableSpace {
+                Text(store.t("可用 \(ByteFormatters.format(avail))", "\(ByteFormatters.format(avail)) available"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "lock.shield")
+                .font(.system(size: 28))
+                .foregroundStyle(.orange)
+            Text(store.t("无法访问此文件夹", "Cannot Access Folder"))
+                .font(.system(size: 14, weight: .semibold))
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            HStack(spacing: 10) {
+                Button(store.t("打开完全磁盘访问设置", "Open Full Disk Access Settings")) {
+                    AppActions.openFullDiskAccessSettings()
+                }
+                Button(store.t("重试", "Retry")) { tab.reload() }
+                Button(store.t("回到主目录", "Go Home")) { tab.navigate(to: FileManager.default.homeDirectoryForCurrentUser) }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - 选择逻辑
+
+    private func ensureSelectedForContextAction(_ item: FileItem) {
+        store.activatePane(pane.side)
+        if !tab.selectedIDs.contains(item.id) {
+            tab.selectedIDs = [item.id]
+            tab.lastSelectedID = item.id
+        }
+    }
+
+    private func handleSelection(item: FileItem, items: [FileItem], modifiers: NSEvent.ModifierFlags) {
+        QuickLookCoordinator.shared.claimFocus()
+        store.activatePane(pane.side)
+        if modifiers.contains(.command) {
+            if tab.selectedIDs.contains(item.id) {
+                tab.selectedIDs.remove(item.id)
+            } else {
+                tab.selectedIDs.insert(item.id)
+                tab.lastSelectedID = item.id
+            }
+        } else if modifiers.contains(.shift),
+                  let anchor = tab.lastSelectedID,
+                  let startIdx = items.firstIndex(where: { $0.id == anchor }),
+                  let endIdx = items.firstIndex(where: { $0.id == item.id }) {
+            let low = min(startIdx, endIdx)
+            let high = max(startIdx, endIdx)
+            tab.selectedIDs = Set(items[low...high].map(\.id))
+        } else {
+            tab.selectedIDs = [item.id]
+            tab.lastSelectedID = item.id
+        }
+        QuickLookCoordinator.shared.refreshIfVisible()
+    }
+}
+
+/// 高密度树形单行文件条目视图（支持层级缩进、展开/收起三角、跨窗格拖放与文件夹拖入）
+private struct FileRowView: View {
+    let item: FileItem
+    let displayName: String
+    let depth: Int
+    let isExpanded: Bool
+    let showDisclosureColumn: Bool
+    let index: Int
+    let isSelected: Bool
+    let isCut: Bool
+    let isActivePane: Bool
+    let folderSize: FolderSizeResult?
+    let formattedDate: String
+    let onSelect: (NSEvent.ModifierFlags) -> Void
+    let onDoubleClick: () -> Void
+    let onToggleExpand: (Bool) -> Void
+    let onBeginDrag: () -> URL
+    let onDropURLsIntoFolder: ([URL]) -> Void
+
+    @State private var isDropTarget = false
+
+    private var sizeText: String {
+        if item.isBrowsableFolder {
+            if let folderSize { return ByteFormatters.format(folderSize.totalBytes) }
+            return "--"
+        }
+        return item.fileSize.map(ByteFormatters.format) ?? "--"
+    }
+
+    private var rowBackground: Color {
+        if isDropTarget { return Color.accentColor.opacity(0.28) }
+        if isSelected { return isActivePane ? Color.accentColor : Color.secondary.opacity(0.24) }
+        return index.isMultiple(of: 2) ? Color.clear : Color.primary.opacity(0.025)
+    }
+
+    private var primaryTextColor: Color { (isSelected && isActivePane) ? Color.white : Color.primary }
+    private var secondaryTextColor: Color { (isSelected && isActivePane) ? Color.white.opacity(0.85) : Color.secondary }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                if depth > 0 {
+                    HStack(spacing: 0) {
+                        ForEach(0..<depth, id: \.self) { _ in
+                            HStack(spacing: 0) {
+                                Rectangle()
+                                    .fill((isSelected && isActivePane) ? Color.white.opacity(0.28) : Color.primary.opacity(0.1))
+                                    .frame(width: 1)
+                                    .padding(.leading, 7)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(width: 18)
+                        }
+                    }
+                }
+
+                if showDisclosureColumn {
+                    if item.isBrowsableFolder {
+                        Button {
+                            let isOption = NSEvent.modifierFlags.contains(.option)
+                            onToggleExpand(isOption)
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(secondaryTextColor)
+                                .frame(width: 16, height: 18)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Color.clear.frame(width: 16, height: 18)
+                    }
+                }
+
+                Image(nsImage: IconCache.shared.icon(for: item, size: 17))
+                    .resizable()
+                    .frame(width: 17, height: 17)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 4) {
+                        Text(displayName)
+                            .font(.system(size: 12.5, weight: item.isBrowsableFolder ? .medium : .regular))
+                            .foregroundStyle(primaryTextColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+
+                        if !item.tags.isEmpty {
+                            HStack(spacing: 2) {
+                                ForEach(item.tags.prefix(3)) { tag in
+                                    Circle()
+                                        .fill(finderTagSwiftUIColor(tag.colorIndex))
+                                        .frame(width: 7, height: 7)
+                                }
+                            }
+                        }
+                        if isCut {
+                            Image(systemName: "scissors")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(isSelected && isActivePane ? Color.white : Color.orange)
+                        }
+                        if item.isSymbolicLink {
+                            Image(systemName: "arrow.uturn.forward")
+                                .font(.system(size: 9))
+                                .foregroundStyle(secondaryTextColor)
+                        }
+                        if !item.isReadable {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(secondaryTextColor)
+                        }
+                    }
+                    if let rel = item.relativeSubpath {
+                        Text(rel)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(secondaryTextColor)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Text(formattedDate)
+                .font(.system(size: 11.5))
+                .foregroundStyle(secondaryTextColor)
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 122, alignment: .leading)
+
+            Text(sizeText)
+                .font(.system(size: 11.5))
+                .foregroundStyle(secondaryTextColor)
+                .monospacedDigit()
+                .lineLimit(1)
+                .frame(width: 78, alignment: .trailing)
+
+            Text(item.typeDescription)
+                .font(.system(size: 11.5))
+                .foregroundStyle(secondaryTextColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(width: 108, alignment: .leading)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4.5)
+        .background(
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(rowBackground)
+                .padding(.horizontal, 4)
+        )
+        .opacity(isCut ? 0.45 : (item.isHidden ? 0.65 : 1.0))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleClick() }
+        .onTapGesture { onSelect(NSEvent.modifierFlags) }
+        .draggable(onBeginDrag())
+        .modifier(ConditionalFolderDropModifier(
+            isFolder: item.isBrowsableFolder,
+            isDropTarget: $isDropTarget,
+            onDropURLs: onDropURLsIntoFolder
+        ))
+    }
+}
+
+/// 图标网格单项视图（支持跨窗格拖放与文件夹拖入）
+private struct GridTileView: View {
+    let item: FileItem
+    let displayName: String
+    let isSelected: Bool
+    let isCut: Bool
+    let isActivePane: Bool
+    let onSelect: (NSEvent.ModifierFlags) -> Void
+    let onDoubleClick: () -> Void
+    let onBeginDrag: () -> URL
+    let onDropURLsIntoFolder: ([URL]) -> Void
+
+    @State private var isDropTarget = false
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(nsImage: IconCache.shared.icon(for: item, size: 48))
+                .resizable()
+                .aspectRatio(contentMode: .fit)
+                .frame(width: 48, height: 48)
+            Text(displayName)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .foregroundStyle(isSelected && isActivePane ? Color.white : Color.primary)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(
+                    RoundedRectangle(cornerRadius: 4)
+                        .fill(isSelected ? (isActivePane ? Color.accentColor : Color.secondary.opacity(0.3)) : Color.clear)
+                )
+        }
+        .padding(6)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isDropTarget ? Color.accentColor.opacity(0.25) : (isSelected ? Color.accentColor.opacity(0.12) : Color.clear))
+        )
+        .opacity(isCut ? 0.45 : (item.isHidden ? 0.65 : 1.0))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleClick() }
+        .onTapGesture { onSelect(NSEvent.modifierFlags) }
+        .draggable(onBeginDrag())
+        .modifier(ConditionalFolderDropModifier(
+            isFolder: item.isBrowsableFolder,
+            isDropTarget: $isDropTarget,
+            onDropURLs: onDropURLsIntoFolder
+        ))
+    }
+}

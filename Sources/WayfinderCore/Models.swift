@@ -1,0 +1,594 @@
+// Wayfinder 核心数据模型：基于 dev+inode 的稳定 FileID、标签、分组、冲突策略、撤销动作与偏好配置
+
+import Foundation
+import UniformTypeIdentifiers
+
+/// 基于 POSIX 设备号 + inode 的稳定文件标识（重命名与增量刷新时选中不丢失）
+public struct FileID: Hashable, Codable, Sendable {
+    public let device: UInt64
+    public let inode: UInt64
+    /// 当无法获取 stat 时退回标准化路径哈希
+    public let fallbackPath: String?
+
+    public init(device: UInt64, inode: UInt64) {
+        self.device = device
+        self.inode = inode
+        self.fallbackPath = nil
+    }
+
+    public init(fallbackPath: String) {
+        self.device = 0
+        self.inode = 0
+        self.fallbackPath = fallbackPath
+    }
+}
+
+/// 文件种类分类
+public enum FileKind: String, Codable, Sendable {
+    case file
+    case directory
+    case symlink
+    case alias
+    case package
+}
+
+/// Finder 标签及其标准颜色索引
+public struct FinderTag: Hashable, Codable, Sendable, Identifiable {
+    public var id: String { name }
+    public let name: String
+    public let colorIndex: Int // 0=无色, 1=灰, 2=绿, 3=紫, 4=蓝, 5=黄, 6=红, 7=橙
+
+    public init(name: String, colorIndex: Int = 0) {
+        self.name = name
+        self.colorIndex = colorIndex
+    }
+
+    /// 常见内置颜色标签名映射
+    public static func inferredColorIndex(for tagName: String) -> Int {
+        switch tagName.lowercased() {
+        case "gray", "grey", "灰色": return 1
+        case "green", "绿色": return 2
+        case "purple", "紫色": return 3
+        case "blue", "蓝色": return 4
+        case "yellow", "黄色": return 5
+        case "red", "红色": return 6
+        case "orange", "橙色": return 7
+        default: return 4
+        }
+    }
+
+    public static let standardTags: [FinderTag] = [
+        FinderTag(name: "Red", colorIndex: 6),
+        FinderTag(name: "Orange", colorIndex: 7),
+        FinderTag(name: "Yellow", colorIndex: 5),
+        FinderTag(name: "Green", colorIndex: 2),
+        FinderTag(name: "Blue", colorIndex: 4),
+        FinderTag(name: "Purple", colorIndex: 3),
+        FinderTag(name: "Gray", colorIndex: 1)
+    ]
+}
+
+/// 单个文件或目录条目元数据
+public struct FileItem: Identifiable, Hashable, Sendable {
+    public let id: FileID
+    public let url: URL
+    public let name: String
+    public let kind: FileKind
+    public let isDirectory: Bool
+    public let isPackage: Bool
+    public let isHidden: Bool
+    public let isSymbolicLink: Bool
+    public let isReadable: Bool
+    public let symlinkTarget: String?
+    public let fileSize: Int64?
+    public let creationDate: Date?
+    public let modificationDate: Date?
+    public let accessDate: Date?
+    public let typeDescription: String
+    public let contentTypeIdentifier: String?
+    public let fileExtension: String
+    public let posixPermissions: String
+    public let tags: [FinderTag]
+    public let relativeSubpath: String?
+
+    /// 视为可进入目录（排除 .app/.bundle 等 macOS 包目录）
+    public var isBrowsableFolder: Bool {
+        isDirectory && !isPackage
+    }
+
+    public init(
+        id: FileID? = nil,
+        url: URL,
+        name: String,
+        kind: FileKind? = nil,
+        isDirectory: Bool,
+        isPackage: Bool = false,
+        isHidden: Bool = false,
+        isSymbolicLink: Bool = false,
+        isReadable: Bool = true,
+        symlinkTarget: String? = nil,
+        fileSize: Int64? = nil,
+        creationDate: Date? = nil,
+        modificationDate: Date? = nil,
+        accessDate: Date? = nil,
+        typeDescription: String = "Document",
+        contentTypeIdentifier: String? = nil,
+        fileExtension: String = "",
+        posixPermissions: String = "",
+        tags: [FinderTag] = [],
+        relativeSubpath: String? = nil
+    ) {
+        self.id = id ?? FileID(fallbackPath: url.standardizedFileURL.path)
+        self.url = url
+        self.name = name
+        if let kind {
+            self.kind = kind
+        } else if isSymbolicLink {
+            self.kind = .symlink
+        } else if isPackage {
+            self.kind = .package
+        } else if isDirectory {
+            self.kind = .directory
+        } else {
+            self.kind = .file
+        }
+        self.isDirectory = isDirectory
+        self.isPackage = isPackage
+        self.isHidden = isHidden
+        self.isSymbolicLink = isSymbolicLink
+        self.isReadable = isReadable
+        self.symlinkTarget = symlinkTarget
+        self.fileSize = fileSize
+        self.creationDate = creationDate
+        self.modificationDate = modificationDate
+        self.accessDate = accessDate
+        self.typeDescription = typeDescription
+        self.contentTypeIdentifier = contentTypeIdentifier
+        self.fileExtension = fileExtension
+        self.posixPermissions = posixPermissions
+        self.tags = tags
+        self.relativeSubpath = relativeSubpath
+    }
+}
+
+/// 列表排序字段
+public enum SortField: String, CaseIterable, Codable, Sendable {
+    case name
+    case dateModified
+    case size
+    case kind
+    case fileExtension
+
+    public var displayTitle: String {
+        switch self {
+        case .name: return "Name"
+        case .dateModified: return "Date Modified"
+        case .size: return "Size"
+        case .kind: return "Kind"
+        case .fileExtension: return "Extension"
+        }
+    }
+}
+
+/// 列表分组方式
+public enum GroupKey: String, CaseIterable, Codable, Sendable {
+    case none
+    case kind
+    case dateModified
+    case size
+    case firstLetter
+
+    public var displayTitle: String {
+        switch self {
+        case .none: return "None"
+        case .kind: return "Kind"
+        case .dateModified: return "Date Modified"
+        case .size: return "Size"
+        case .firstLetter: return "Name Initial"
+        }
+    }
+}
+
+/// 分组结果
+public struct FileGroupSection: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let items: [FileItem]
+
+    public init(id: String, title: String, items: [FileItem]) {
+        self.id = id
+        self.title = title
+        self.items = items
+    }
+}
+
+/// 文件列表展示模式
+public enum FileViewMode: String, CaseIterable, Codable, Sendable {
+    case list
+    case grid
+
+    public var displayTitle: String {
+        switch self {
+        case .list: return "Details"
+        case .grid: return "Icons"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .list: return "list.bullet"
+        case .grid: return "square.grid.2x2"
+        }
+    }
+}
+
+/// 搜索范围模式
+public enum SearchScope: String, CaseIterable, Codable, Sendable {
+    case currentFolder
+    case subfolders
+    case spotlight
+
+    public var displayTitle: String {
+        switch self {
+        case .currentFolder: return "Filter"
+        case .subfolders: return "Subfolders"
+        case .spotlight: return "Spotlight"
+        }
+    }
+
+    public var placeholder: String {
+        switch self {
+        case .currentFolder: return "Filter folder..."
+        case .subfolders: return "Search subfolders..."
+        case .spotlight: return "Spotlight search..."
+        }
+    }
+}
+
+/// 快速搜索过滤器
+public enum QuickFilterKind: String, CaseIterable, Codable, Sendable {
+    case all
+    case folders
+    case images
+    case documents
+    case code
+    case archives
+
+    public var displayTitle: String {
+        switch self {
+        case .all: return "All"
+        case .folders: return "Folders"
+        case .images: return "Images"
+        case .documents: return "Docs"
+        case .code: return "Code"
+        case .archives: return "Archives"
+        }
+    }
+}
+
+/// 左右窗格标识
+public enum PaneSide: String, Codable, Sendable {
+    case left
+    case right
+
+    public var opposite: PaneSide {
+        self == .left ? .right : .left
+    }
+}
+
+/// 剪贴板操作类型（支持真实剪切与复制）
+public enum ClipboardOperation: String, Codable, Sendable {
+    case copy
+    case cut
+}
+
+/// 内部文件剪贴板状态
+public struct FileClipboard: Equatable, Sendable {
+    public let urls: [URL]
+    public let operation: ClipboardOperation
+
+    public init(urls: [URL], operation: ClipboardOperation) {
+        self.urls = urls
+        self.operation = operation
+    }
+
+    public var urlSet: Set<URL> {
+        Set(urls.map { $0.standardizedFileURL })
+    }
+}
+
+/// 同名文件冲突处理动作
+public enum ConflictResolution: String, Codable, Sendable {
+    case keepBoth
+    case replace
+    case skip
+}
+
+/// 冲突详情（供 UI 弹窗展示源与目标对比）
+public struct FileConflict: Identifiable, Sendable {
+    public let id = UUID()
+    public let sourceURL: URL
+    public let destinationURL: URL
+    public let sourceSize: Int64?
+    public let destinationSize: Int64?
+    public let sourceModified: Date?
+    public let destinationModified: Date?
+    public let isMove: Bool
+
+    public init(
+        sourceURL: URL,
+        destinationURL: URL,
+        sourceSize: Int64?,
+        destinationSize: Int64?,
+        sourceModified: Date?,
+        destinationModified: Date?,
+        isMove: Bool
+    ) {
+        self.sourceURL = sourceURL
+        self.destinationURL = destinationURL
+        self.sourceSize = sourceSize
+        self.destinationSize = destinationSize
+        self.sourceModified = sourceModified
+        self.destinationModified = destinationModified
+        self.isMove = isMove
+    }
+}
+
+/// 可撤销操作记录
+public enum ReversibleAction: Sendable {
+    case rename(oldURL: URL, newURL: URL)
+    case batchRename(pairs: [(oldURL: URL, newURL: URL)])
+    case move(pairs: [(fromURL: URL, toURL: URL)])
+    case copy(createdURLs: [URL])
+    case trash(pairs: [(originalURL: URL, trashedURL: URL)])
+    case create(createdURL: URL)
+
+    public var displayTitle: String {
+        switch self {
+        case .rename(_, let newURL):
+            return "Rename \"\(newURL.lastPathComponent)\""
+        case .batchRename(let pairs):
+            return "Batch Rename \(pairs.count) Items"
+        case .move(let pairs):
+            return "Move \(pairs.count) Item\(pairs.count == 1 ? "" : "s")"
+        case .copy(let urls):
+            return "Copy \(urls.count) Item\(urls.count == 1 ? "" : "s")"
+        case .trash(let pairs):
+            return "Move \(pairs.count) Item\(pairs.count == 1 ? "" : "s") to Trash"
+        case .create(let url):
+            return "Create \"\(url.lastPathComponent)\""
+        }
+    }
+}
+
+/// 后台文件任务状态
+public struct FileTaskRecord: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let title: String
+    public var detail: String
+    public var progress: Double // 0.0 ... 1.0
+    public var isCompleted: Bool
+    public var errorMessage: String?
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        detail: String = "",
+        progress: Double = 0,
+        isCompleted: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.progress = progress
+        self.isCompleted = isCompleted
+        self.errorMessage = errorMessage
+    }
+}
+
+/// 目录大小异步计算结果
+public struct FolderSizeResult: Equatable, Sendable {
+    public let totalBytes: Int64
+    public let itemCount: Int
+
+    public init(totalBytes: Int64, itemCount: Int) {
+        self.totalBytes = totalBytes
+        self.itemCount = itemCount
+    }
+}
+
+/// 磁盘卷信息
+public struct VolumeInfo: Identifiable, Hashable, Sendable {
+    public var id: URL { url }
+    public let url: URL
+    public let name: String
+    public let totalCapacity: Int64?
+    public let availableCapacity: Int64?
+    public let isInternal: Bool
+    public let isRemovable: Bool
+    public let isEjectable: Bool
+
+    public init(
+        url: URL,
+        name: String,
+        totalCapacity: Int64?,
+        availableCapacity: Int64?,
+        isInternal: Bool,
+        isRemovable: Bool,
+        isEjectable: Bool = false
+    ) {
+        self.url = url
+        self.name = name
+        self.totalCapacity = totalCapacity
+        self.availableCapacity = availableCapacity
+        self.isInternal = isInternal
+        self.isRemovable = isRemovable
+        self.isEjectable = isEjectable
+    }
+}
+
+/// 文件校验和结果
+public struct FileChecksums: Equatable, Sendable {
+    public let md5: String
+    public let sha256: String
+
+    public init(md5: String, sha256: String) {
+        self.md5 = md5
+        self.sha256 = sha256
+    }
+}
+
+/// 排序配置快照
+public struct SortDescriptorConfig: Equatable, Codable, Sendable {
+    public var field: SortField
+    public var ascending: Bool
+    public var foldersFirst: Bool
+
+    public init(field: SortField = .name, ascending: Bool = true, foldersFirst: Bool = true) {
+        self.field = field
+        self.ascending = ascending
+        self.foldersFirst = foldersFirst
+    }
+}
+
+/// 回车键行为模式（默认保留 macOS 访达回车重命名习惯，同时允许切换）
+public enum ReturnKeyBehavior: String, CaseIterable, Codable, Sendable {
+    case rename
+    case open
+
+    public var displayTitle: String {
+        switch self {
+        case .rename: return "Rename (macOS Finder style)"
+        case .open: return "Open (Windows Explorer style)"
+        }
+    }
+}
+
+/// 路径复制格式
+public enum PathCopyStyle: String, CaseIterable, Sendable {
+    case posix
+    case shellQuoted
+    case fileURL
+
+    public var displayTitle: String {
+        switch self {
+        case .posix: return "POSIX Path"
+        case .shellQuoted: return "Shell-Quoted Path"
+        case .fileURL: return "file:// URL"
+        }
+    }
+}
+
+/// 新建文件模板
+public enum NewFileTemplate: String, CaseIterable, Sendable {
+    case plainText = "Untitled.txt"
+    case markdown = "Untitled.md"
+    case shellScript = "script.sh"
+    case pythonScript = "script.py"
+    case rScript = "analysis.R"
+
+    public var displayTitle: String {
+        switch self {
+        case .plainText: return "Text File (.txt)"
+        case .markdown: return "Markdown (.md)"
+        case .shellScript: return "Shell Script (.sh)"
+        case .pythonScript: return "Python Script (.py)"
+        case .rScript: return "R Script (.R)"
+        }
+    }
+
+    public var defaultContent: String {
+        switch self {
+        case .plainText: return ""
+        case .markdown: return "# Title\n\n"
+        case .shellScript: return "#!/bin/bash\nset -euo pipefail\n\n"
+        case .pythonScript: return "#!/usr/bin/env python3\n\"\"\"Module docstring.\"\"\"\n\n"
+        case .rScript: return "# Analysis script\n\n"
+        }
+    }
+}
+
+/// 界面语言设置（默认简体中文）
+public enum AppLanguage: String, CaseIterable, Codable, Sendable {
+    case zhHans = "zh-Hans"
+    case en = "en"
+
+    public var displayTitle: String {
+        switch self {
+        case .zhHans: return "简体中文"
+        case .en: return "English"
+        }
+    }
+}
+
+/// 用户偏好配置
+public struct AppPreferences: Codable, Equatable, Sendable {
+    public var language: AppLanguage = .zhHans
+    public var returnKeyBehavior: ReturnKeyBehavior = .rename
+    public var doubleClickEmptyGoesUp: Bool = true
+    public var extractArchivesOnDoubleClick: Bool = true
+    public var showFileExtensions: Bool = true
+    public var rememberSessionOnRestart: Bool = true
+    public var preferredTerminalApp: String = "Terminal"
+    public var preferredEditorApp: String = "Visual Studio Code"
+    public var defaultFoldersFirst: Bool = true
+
+    public init() {}
+}
+
+/// 每目录独立视图记忆
+public struct FolderViewSetting: Codable, Equatable, Sendable {
+    public var sortConfig: SortDescriptorConfig
+    public var groupKey: GroupKey
+    public var viewMode: FileViewMode
+
+    public init(sortConfig: SortDescriptorConfig, groupKey: GroupKey, viewMode: FileViewMode) {
+        self.sortConfig = sortConfig
+        self.groupKey = groupKey
+        self.viewMode = viewMode
+    }
+}
+
+/// 文件系统操作错误
+public enum WayfinderError: LocalizedError, Sendable {
+    case directoryNotFound(String)
+    case notADirectory(String)
+    case emptyName
+    case invalidName(String)
+    case destinationConflict(String)
+    case cannotMoveIntoSelf(String)
+    case nothingToUndo
+    case nothingToRedo
+    case operationFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .directoryNotFound(let path):
+            return "Directory not found: \(path)"
+        case .notADirectory(let path):
+            return "Path is not a directory: \(path)"
+        case .emptyName:
+            return "Name cannot be empty."
+        case .invalidName(let name):
+            return "Invalid file name: \(name)"
+        case .destinationConflict(let name):
+            return "An item named \"\(name)\" already exists."
+        case .cannotMoveIntoSelf(let name):
+            return "Cannot move or copy \"\(name)\" into itself."
+        case .nothingToUndo:
+            return "Nothing to undo."
+        case .nothingToRedo:
+            return "Nothing to redo."
+        case .operationFailed(let message):
+            return message
+        }
+    }
+}
+
+/// 字节数格式化辅助工具
+public enum ByteFormatters {
+    public static func format(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}

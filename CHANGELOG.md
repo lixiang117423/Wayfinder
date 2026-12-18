@@ -1,0 +1,15 @@
+# Changelog
+
+All notable changes to **Wayfinder** are documented in this file.
+
+## [0.1.0] - 2026-12-19
+
+### Added
+- Native macOS file manager (SwiftUI + AppKit, macOS 14+, Apple Silicon) packaged as `.app` and `.dmg`.
+- Dual-pane + multi-tab workspace with closed-tab recovery (`Cmd+Shift+T`), session persistence, per-folder view memory, and cross-pane multi-file drag-and-drop.
+- Expandable/collapsible tree list view in both main panes (`▸`/`▾`, `←`/`→` keyboard navigation, indent guides, Collapse All).
+- Intuitive macOS + Explorer hybrid interactions: `Space` native Quick Look (`QLPreviewPanel` with full responder chain), `Return`/`F2` rename (stem pre-selected), double-click empty space to go up, type-ahead filename jump, real Cut/Copy/Paste (`Cmd+X`/`C`/`V`), and global Undo/Redo (`Cmd+Z`/`Cmd+Shift+Z`).
+- Stable `dev + inode` `FileID`, incremental directory diff, 5-way collapsible grouping, APFS `copyfile` clone copy, safe cross-volume move, side-by-side conflict resolution dialog, and regex/numbering batch rename.
+- Enhanced breadcrumb path bar with per-level subfolder menus, breadcrumb drag-and-drop, `Tab` path auto-completion, and history dropdown.
+- Customizable Quick Access sidebar with free drag-to-reorder, drag-to-pin, custom alias renaming, and Google Calendar 11-color folder palette; collapsible Recent Folders, Locations (with eject), Finder Tags, and Folder Tree.
+- Three-mode search (Filter / Subfolders / Spotlight `mdfind`), quick filter chips, right preview inspector (images, PDF, code/text, permissions, Finder tags, MD5/SHA-256 checksums), top toolbar AirDrop button, built-in archive extraction on double-click, and live Chinese/English UI switching (Chinese default).

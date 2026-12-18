@@ -1,0 +1,202 @@
+// WayfinderCore 完整单元测试：覆盖稳定 FileID、Diff、分组、撤销重做栈、批量重命名、冲突处理、压缩解压、路径补全与双哈希
+
+import Foundation
+import XCTest
+@testable import WayfinderCore
+
+final class WayfinderCoreTests: XCTestCase {
+    private var sandboxURL: URL!
+    private let service = FileSystemService()
+
+    override func setUpWithError() throws {
+        let base = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("tmp/wayfinder_tests", isDirectory: true)
+        sandboxURL = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxURL, withIntermediateDirectories: true)
+    }
+
+    func testFoldersFirstAndNaturalSorting() throws {
+        try FileManager.default.createDirectory(
+            at: sandboxURL.appendingPathComponent("z_folder"),
+            withIntermediateDirectories: true
+        )
+        try FileManager.default.createDirectory(
+            at: sandboxURL.appendingPathComponent("a_folder"),
+            withIntermediateDirectories: true
+        )
+        try Data("1".utf8).write(to: sandboxURL.appendingPathComponent("file10.txt"))
+        try Data("2".utf8).write(to: sandboxURL.appendingPathComponent("file2.txt"))
+        try Data("3".utf8).write(to: sandboxURL.appendingPathComponent(".secret"))
+
+        let visible = try service.listDirectory(
+            at: sandboxURL,
+            showHidden: false,
+            sort: SortDescriptorConfig(field: .name, ascending: true, foldersFirst: true)
+        )
+        XCTAssertEqual(visible.map(\.name), ["a_folder", "z_folder", "file2.txt", "file10.txt"])
+
+        let withHidden = try service.listDirectory(
+            at: sandboxURL,
+            showHidden: true,
+            sort: SortDescriptorConfig(field: .name, ascending: true, foldersFirst: true)
+        )
+        XCTAssertTrue(withHidden.contains(where: { $0.name == ".secret" }))
+    }
+
+    func testStableFileIDAcrossRenameAndDirectoryDiff() throws {
+        let fileA = sandboxURL.appendingPathComponent("alpha.txt")
+        let fileB = sandboxURL.appendingPathComponent("beta.txt")
+        try Data("hello".utf8).write(to: fileA)
+        try Data("world".utf8).write(to: fileB)
+
+        let beforeItems = try service.listDirectory(at: sandboxURL, showHidden: false, sort: SortDescriptorConfig())
+        let originalAlphaID = try XCTUnwrap(beforeItems.first(where: { $0.name == "alpha.txt" })?.id)
+
+        // 重命名后 FileID (dev + inode) 保持不变
+        let renamedURL = try service.renameItem(at: fileA, to: "alpha_renamed.txt")
+        let fileC = sandboxURL.appendingPathComponent("gamma.txt")
+        try Data("new".utf8).write(to: fileC)
+
+        let afterItems = try service.listDirectory(at: sandboxURL, showHidden: false, sort: SortDescriptorConfig())
+        let renamedAlphaID = try XCTUnwrap(afterItems.first(where: { $0.url == renamedURL })?.id)
+        XCTAssertEqual(originalAlphaID, renamedAlphaID)
+
+        let diff = DirectoryOrganizer.diff(old: beforeItems, new: afterItems)
+        XCTAssertEqual(diff.inserted.count, 1)
+        XCTAssertTrue(diff.updated.contains(originalAlphaID))
+        XCTAssertTrue(diff.removed.isEmpty)
+    }
+
+    func testGroupingAndQuickFilters() throws {
+        try FileManager.default.createDirectory(at: sandboxURL.appendingPathComponent("DocsDir"), withIntermediateDirectories: true)
+        try Data("print('hi')".utf8).write(to: sandboxURL.appendingPathComponent("script.py"))
+        try Data(repeating: 0, count: 200).write(to: sandboxURL.appendingPathComponent("photo.png"))
+
+        let items = try service.listDirectory(at: sandboxURL, showHidden: false, sort: SortDescriptorConfig())
+        let groupedByKind = DirectoryOrganizer.group(items, by: .kind)
+        XCTAssertGreaterThanOrEqual(groupedByKind.count, 2)
+        XCTAssertEqual(groupedByKind.first?.title, "Folders")
+
+        let codeOnly = items.filter { DirectoryOrganizer.matchesQuickFilter($0, filter: .code) }
+        XCTAssertEqual(codeOnly.map(\.name), ["script.py"])
+
+        let imagesOnly = items.filter { DirectoryOrganizer.matchesQuickFilter($0, filter: .images) }
+        XCTAssertEqual(imagesOnly.map(\.name), ["photo.png"])
+    }
+
+    func testSafeCopyMoveConflictAndUndoRedoStack() throws {
+        let dirA = try service.createFolder(named: "FolderA", in: sandboxURL)
+        let dirB = try service.createFolder(named: "FolderB", in: sandboxURL)
+
+        let srcFile = dirA.appendingPathComponent("report.txt")
+        try Data("hello wayfinder".utf8).write(to: srcFile)
+
+        // 复制并检测冲突
+        let copied1 = try service.copyItems([srcFile], to: dirB)
+        XCTAssertEqual(copied1.first?.lastPathComponent, "report.txt")
+        XCTAssertNotNil(service.detectConflict(source: srcFile, destinationDirectory: dirB, isMove: false))
+
+        // keepBoth 自动避免覆盖
+        let copied2 = try service.copyItems([srcFile], to: dirB)
+        XCTAssertEqual(copied2.first?.lastPathComponent, "report (2).txt")
+
+        // 禁止移动到自身内部
+        XCTAssertThrowsError(try service.moveItems([dirA], to: dirA))
+
+        // 撤销与重做：重命名 + 移动
+        let undoStack = UndoStack()
+        let renamed = try service.renameItem(at: copied2[0], to: "final.txt")
+        undoStack.record(.rename(oldURL: copied2[0], newURL: renamed))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renamed.path))
+
+        _ = try undoStack.undo(using: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copied2[0].path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: renamed.path))
+
+        _ = try undoStack.redo(using: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renamed.path))
+    }
+
+    func testBatchRenameRegexNumberingAndTwoPhaseSwap() throws {
+        let f1 = sandboxURL.appendingPathComponent("img_a.png")
+        let f2 = sandboxURL.appendingPathComponent("img_b.png")
+        try Data("1".utf8).write(to: f1)
+        try Data("2".utf8).write(to: f2)
+
+        let items = try service.listDirectory(at: sandboxURL, showHidden: false, sort: SortDescriptorConfig())
+        var rule = BatchRenameRule()
+        rule.findText = "^img_"
+        rule.replaceText = "fig_"
+        rule.useRegex = true
+        rule.addSequenceNumber = true
+        rule.sequenceStart = 1
+        rule.sequenceDigits = 2
+
+        let preview = BatchRenameEngine.preview(items: items, rule: rule)
+        XCTAssertEqual(preview.map(\.proposedName), ["fig_a_01.png", "fig_b_02.png"])
+        XCTAssertFalse(preview.contains(where: \.hasConflict))
+
+        let pairs = try BatchRenameEngine.execute(previewItems: preview)
+        XCTAssertEqual(pairs.count, 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: sandboxURL.appendingPathComponent("fig_a_01.png").path))
+
+        // 验证撤销批量重命名
+        let undoStack = UndoStack()
+        undoStack.record(.batchRename(pairs: pairs))
+        _ = try undoStack.undo(using: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f2.path))
+    }
+
+    func testZipCompressExtractAndPathAutocomplete() async throws {
+        let dir = try service.createFolder(named: "ProjectAlpha", in: sandboxURL)
+        let note = dir.appendingPathComponent("readme.txt")
+        try Data("archive test".utf8).write(to: note)
+
+        // 路径自动补全
+        let ac = SystemIntegrationService.autocompletePath(sandboxURL.path + "/Pro")
+        XCTAssertTrue(ac.completed.hasSuffix("/ProjectAlpha/"))
+        XCTAssertEqual(ac.suggestions, ["ProjectAlpha"])
+
+        // 压缩与解压闭环
+        let zipURL = try await SystemIntegrationService.compressToZip(urls: [note], in: dir, service: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: zipURL.path))
+        let extractedDir = try await SystemIntegrationService.extractArchive(at: zipURL, service: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extractedDir.appendingPathComponent("readme.txt").path))
+
+        // 路径格式
+        let quoted = SystemIntegrationService.formatPath(URL(fileURLWithPath: "/tmp/my file.txt"), style: .shellQuoted)
+        XCTAssertEqual(quoted, "'/tmp/my file.txt'")
+    }
+
+    func testRecursiveSearchAndFolderSize() async throws {
+        let nested = sandboxURL.appendingPathComponent("alpha/beta", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let payload = Data(repeating: 65, count: 4096)
+        let fileURL = nested.appendingPathComponent("target_notes.md")
+        try payload.write(to: fileURL)
+
+        let hits = await service.searchRecursively(in: sandboxURL, query: "target_notes", showHidden: false)
+        XCTAssertEqual(hits.count, 1)
+        XCTAssertEqual(hits.first?.name, "target_notes.md")
+        XCTAssertEqual(hits.first?.relativeSubpath, "alpha/beta")
+
+        let calculator = FolderSizeCalculator()
+        let sizeResult = await calculator.calculateSize(for: sandboxURL.appendingPathComponent("alpha"), modificationDate: nil)
+        XCTAssertGreaterThanOrEqual(sizeResult.totalBytes, 4096)
+        XCTAssertEqual(sizeResult.itemCount, 2)
+    }
+
+    func testPathResolutionAndChecksums() async throws {
+        let resolvedHome = service.resolvePath("~")
+        XCTAssertEqual(resolvedHome, FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL)
+        let resolvedQuoted = service.resolvePath("\"\(sandboxURL.path)\"")
+        XCTAssertEqual(resolvedQuoted, sandboxURL.standardizedFileURL)
+
+        let file = sandboxURL.appendingPathComponent("hash.txt")
+        try Data("abc".utf8).write(to: file)
+        let sums = try await service.computeChecksums(for: file)
+        XCTAssertEqual(sums.md5, "900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual(sums.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+}

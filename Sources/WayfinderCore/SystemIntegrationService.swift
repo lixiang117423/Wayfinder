@@ -1,0 +1,395 @@
+// 系统深度集成服务：APFS clone 复制、安全跨卷移动、压缩解压、Spotlight 搜索、Finder 标签读写与路径自动补全
+
+import Darwin
+import Foundation
+
+/// 系统级高级文件与 macOS 集成能力
+public enum SystemIntegrationService {
+    /// 使用 copyfile(3) + COPYFILE_CLONE 在 APFS 同卷实现秒级写时复制（跨卷自动回退全量拷贝）
+    public static func cloneOrCopyItem(from source: URL, to destination: URL) throws {
+        let srcPath = source.standardizedFileURL.path
+        let dstPath = destination.standardizedFileURL.path
+        let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE)
+        let rc = copyfile(srcPath, dstPath, nil, flags)
+        if rc != 0 {
+            // 若底层 copyfile 因特殊文件系统失败，回退至标准 FileManager.copyItem
+            try FileManager.default.copyItem(at: source, to: destination)
+        }
+    }
+
+    /// 跨卷安全移动：同卷原子 rename；跨卷先复制校验大小后再移入目标（未校验通过绝不移除源文件）
+    public static func safeMoveItem(from source: URL, to destination: URL) throws {
+        let src = source.standardizedFileURL
+        let dst = destination.standardizedFileURL
+
+        let srcDev = deviceID(of: src)
+        let dstParentDev = deviceID(of: dst.deletingLastPathComponent())
+
+        if let s = srcDev, let d = dstParentDev, s == d {
+            try FileManager.default.moveItem(at: src, to: dst)
+            return
+        }
+
+        // 跨卷路径：先复制并核对存在性与常规文件字节数一致，再移走源
+        try cloneOrCopyItem(from: src, to: dst)
+        guard FileManager.default.fileExists(atPath: dst.path) else {
+            throw WayfinderError.operationFailed("Cross-volume verification failed: target missing.")
+        }
+        let srcVals = try? src.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        let dstVals = try? dst.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        if srcVals?.isRegularFile == true,
+           let sSize = srcVals?.fileSize,
+           let dSize = dstVals?.fileSize,
+           sSize != dSize {
+            throw WayfinderError.operationFailed("Cross-volume size mismatch (\(sSize) vs \(dSize)); source kept intact.")
+        }
+        try FileManager.default.removeItem(at: src)
+    }
+
+    /// 读取设备号
+    public static func deviceID(of url: URL) -> UInt64? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return UInt64(bitPattern: Int64(st.st_dev))
+    }
+
+    /// 路径编辑框 Tab 自动补全（返回共同前缀与候选子目录列表）
+    public static func autocompletePath(_ rawInput: String) -> (completed: String, suggestions: [String]) {
+        let expanded: String
+        let usedTilde = rawInput.hasPrefix("~")
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.path
+        if rawInput == "~" {
+            expanded = homePath + "/"
+        } else if rawInput.hasPrefix("~/") {
+            expanded = homePath + String(rawInput.dropFirst(1))
+        } else {
+            expanded = rawInput
+        }
+
+        guard expanded.hasPrefix("/") else {
+            return (rawInput, [])
+        }
+
+        let ns = expanded as NSString
+        let parentDir: String
+        let prefix: String
+        if expanded.hasSuffix("/") {
+            parentDir = expanded
+            prefix = ""
+        } else {
+            parentDir = ns.deletingLastPathComponent
+            prefix = ns.lastPathComponent
+        }
+
+        let parentURL = URL(fileURLWithPath: parentDir)
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: parentURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isPackageKey],
+            options: prefix.hasPrefix(".") ? [] : [.skipsHiddenFiles]
+        ) else {
+            return (rawInput, [])
+        }
+
+        let matches = contents.compactMap { url -> String? in
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey])
+            guard vals?.isDirectory == true && vals?.isPackage != true else { return nil }
+            let name = url.lastPathComponent
+            if prefix.isEmpty || name.lowercased().hasPrefix(prefix.lowercased()) {
+                return name
+            }
+            return nil
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+
+        guard !matches.isEmpty else {
+            return (rawInput, [])
+        }
+
+        let common = longestCommonPrefix(matches)
+        let joinedBase = parentDir.hasSuffix("/") ? parentDir : parentDir + "/"
+        let fullCompleted = joinedBase + common + (matches.count == 1 ? "/" : "")
+        let displayCompleted: String
+        if usedTilde && fullCompleted.hasPrefix(homePath) {
+            displayCompleted = "~" + String(fullCompleted.dropFirst(homePath.count))
+        } else {
+            displayCompleted = fullCompleted
+        }
+        return (displayCompleted, matches)
+    }
+
+    private static func longestCommonPrefix(_ strings: [String]) -> String {
+        guard var prefix = strings.first else { return "" }
+        for s in strings.dropFirst() {
+            while !s.lowercased().hasPrefix(prefix.lowercased()) {
+                prefix.removeLast()
+                if prefix.isEmpty { return "" }
+            }
+        }
+        return prefix
+    }
+
+    /// Spotlight 极速搜索（封装系统 mdfind，支持目录作用域与取消）
+    public static func spotlightSearch(
+        in directoryURL: URL,
+        query: String,
+        maxResults: Int = 300,
+        service: FileSystemService = .shared
+    ) async -> [FileItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let rootPath = directoryURL.standardizedFileURL.path
+
+        return await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
+            process.arguments = ["-onlyin", rootPath, "-name", trimmed]
+
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = Pipe()
+
+            do {
+                try process.run()
+            } catch {
+                return []
+            }
+
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard !Task.isCancelled,
+                  let text = String(data: data, encoding: .utf8) else { return [] }
+
+            let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            var results: [FileItem] = []
+            for line in text.split(separator: "\n") {
+                if Task.isCancelled || results.count >= maxResults { break }
+                let path = String(line)
+                guard FileManager.default.fileExists(atPath: path) else { continue }
+                let url = URL(fileURLWithPath: path).standardizedFileURL
+                let rel = path.hasPrefix(rootPrefix)
+                    ? String(path.dropFirst(rootPrefix.count))
+                    : url.lastPathComponent
+                let parentRel = (rel as NSString).deletingLastPathComponent
+                results.append(service.makeFileItem(at: url, relativeSubpath: parentRel.isEmpty ? "." : parentRel))
+            }
+            return results
+        }.value
+    }
+
+    /// 压缩选中的文件/目录为标准 macOS ZIP（使用 /usr/bin/ditto，保留资源与权限）
+    public static func compressToZip(
+        urls: [URL],
+        in destinationDirectory: URL,
+        service: FileSystemService = .shared
+    ) async throws -> URL {
+        guard !urls.isEmpty else {
+            throw WayfinderError.operationFailed("No items selected to compress.")
+        }
+        let baseName: String
+        if urls.count == 1 {
+            let name = urls[0].lastPathComponent
+            let stem = (name as NSString).deletingPathExtension
+            baseName = (stem.isEmpty ? name : stem) + ".zip"
+        } else {
+            baseName = "Archive.zip"
+        }
+        let archiveURL = service.uniqueDestinationURL(for: baseName, in: destinationDirectory)
+
+        return try await Task.detached(priority: .userInitiated) {
+            let process = Process()
+            var isDir: ObjCBool = false
+            let singleDirectory = urls.count == 1
+                && FileManager.default.fileExists(atPath: urls[0].path, isDirectory: &isDir)
+                && isDir.boolValue
+
+            if singleDirectory {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                process.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", urls[0].path, archiveURL.path]
+            } else {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+                process.currentDirectoryURL = urls[0].deletingLastPathComponent()
+                process.arguments = ["-r", "-q", archiveURL.path] + urls.map(\.lastPathComponent)
+            }
+            let errPipe = Pipe()
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+
+            guard process.terminationStatus == 0 else {
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Archive failed"
+                throw WayfinderError.operationFailed(errText.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            return archiveURL.standardizedFileURL
+        }.value
+    }
+
+    /// 判断是否为内置支持直接解压的归档格式
+    public static func isSupportedArchive(_ url: URL) -> Bool {
+        let lower = url.lastPathComponent.lowercased()
+        return lower.hasSuffix(".zip")
+            || lower.hasSuffix(".tar.gz")
+            || lower.hasSuffix(".tgz")
+            || lower.hasSuffix(".tar")
+            || lower.hasSuffix(".tar.bz2")
+            || lower.hasSuffix(".tar.xz")
+    }
+
+    /// 安全解压 .zip / .tar.gz / .tgz 到独立非覆盖目标文件夹（若归档内仅单个顶层条目则自动去重套壳）
+    public static func extractArchive(
+        at archiveURL: URL,
+        service: FileSystemService = .shared
+    ) async throws -> URL {
+        let parent = archiveURL.deletingLastPathComponent()
+        var stem = archiveURL.lastPathComponent
+        for suffix in [".tar.gz", ".tgz", ".zip", ".tar.bz2", ".tar.xz", ".tar"] {
+            if stem.lowercased().hasSuffix(suffix) {
+                stem = String(stem.dropLast(suffix.count))
+                break
+            }
+        }
+        let targetDir = service.uniqueDestinationURL(for: stem.isEmpty ? "Extracted" : stem, in: parent)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+
+        return try await Task.detached(priority: .userInitiated) {
+            let ext = archiveURL.pathExtension.lowercased()
+            let lowerName = archiveURL.lastPathComponent.lowercased()
+            let process = Process()
+            if ext == "zip" {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+                process.arguments = ["-x", "-k", archiveURL.path, targetDir.path]
+            } else if lowerName.hasSuffix(".tar.gz") || lowerName.hasSuffix(".tgz") || lowerName.hasSuffix(".tar.bz2") || lowerName.hasSuffix(".tar.xz") || ext == "tar" {
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+                process.arguments = ["-xf", archiveURL.path, "-C", targetDir.path]
+            } else {
+                throw WayfinderError.operationFailed("Unsupported archive format: .\(ext)")
+            }
+
+            let errPipe = Pipe()
+            process.standardError = errPipe
+            try process.run()
+            process.waitUntilExit()
+
+            guard process.terminationStatus == 0 else {
+                let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Extract failed"
+                throw WayfinderError.operationFailed(errText.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+
+            // 如果解压后仅包含单个顶层目录（忽略 __MACOSX），将其平滑提升到当前目录避免双层嵌套
+            if let topEntries = try? FileManager.default.contentsOfDirectory(
+                at: targetDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let meaningful = topEntries.filter { $0.lastPathComponent != "__MACOSX" }
+                if meaningful.count == 1,
+                   let onlyEntry = meaningful.first,
+                   (try? onlyEntry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    let finalURL = service.uniqueDestinationURL(for: onlyEntry.lastPathComponent, in: parent)
+                    try FileManager.default.moveItem(at: onlyEntry, to: finalURL)
+                    // 清理已移空的临时壳目录（含可选 __MACOSX）
+                    let leftovers = (try? FileManager.default.contentsOfDirectory(at: targetDir, includingPropertiesForKeys: nil)) ?? []
+                    if leftovers.allSatisfy({ $0.lastPathComponent == "__MACOSX" || $0.lastPathComponent == ".DS_Store" }) {
+                        try? FileManager.default.removeItem(at: targetDir)
+                    }
+                    return finalURL.standardizedFileURL
+                }
+            }
+
+            return targetDir.standardizedFileURL
+        }.value
+    }
+
+    /// 读取系统全局默认文件查看器 (NSFileViewer)
+    public static func currentDefaultFileViewer() -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        process.arguments = ["read", "-g", "NSFileViewer"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !text.isEmpty else {
+                return "com.apple.finder"
+            }
+            return text
+        } catch {
+            return "com.apple.finder"
+        }
+    }
+
+    /// 设置或恢复系统全局默认文件查看器 (NSFileViewer)，仅在用户显式点击按钮时调用
+    public static func setDefaultFileViewer(bundleIdentifier: String?) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        if let bundleIdentifier, !bundleIdentifier.isEmpty {
+            process.arguments = ["write", "-g", "NSFileViewer", "-string", bundleIdentifier]
+        } else {
+            process.arguments = ["delete", "-g", "NSFileViewer"]
+        }
+        try process.run()
+        process.waitUntilExit()
+        if bundleIdentifier != nil && process.terminationStatus != 0 {
+            throw WayfinderError.operationFailed("Failed to update NSFileViewer.")
+        }
+    }
+
+    /// 读写 macOS 原生 Finder 标签
+    public static func toggleFinderTag(_ tagName: String, on url: URL) throws -> [String] {
+        let nsURL = url as NSURL
+        var current = (try? nsURL.resourceValues(forKeys: [.tagNamesKey])[.tagNamesKey] as? [String]) ?? []
+        if let idx = current.firstIndex(of: tagName) {
+            current.remove(at: idx)
+        } else {
+            current.append(tagName)
+        }
+        try nsURL.setResourceValue(current, forKey: .tagNamesKey)
+        return current
+    }
+
+    /// 格式化路径复制字符串
+    public static func formatPath(_ url: URL, style: PathCopyStyle) -> String {
+        switch style {
+        case .posix:
+            return url.path
+        case .shellQuoted:
+            let escaped = url.path.replacingOccurrences(of: "'", with: "'\\''")
+            return "'\(escaped)'"
+        case .fileURL:
+            return url.absoluteString
+        }
+    }
+
+    /// 检测本机已安装的终端应用列表
+    public static func installedTerminalApps() -> [String] {
+        let candidates = ["Terminal", "iTerm", "Ghostty", "Warp", "WezTerm"]
+        return candidates.filter { appExists($0) }
+    }
+
+    /// 检测本机已安装的代码编辑器列表
+    public static func installedEditorApps() -> [String] {
+        let candidates = ["Visual Studio Code", "Cursor", "Zed", "Positron", "Xcode", "Sublime Text"]
+        return candidates.filter { appExists($0) }
+    }
+
+    private static func appExists(_ appName: String) -> Bool {
+        let fm = FileManager.default
+        let paths = [
+            "/Applications/\(appName).app",
+            "/System/Applications/Utilities/\(appName).app",
+            "/System/Applications/\(appName).app",
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("Applications/\(appName).app").path
+        ]
+        return paths.contains { fm.fileExists(atPath: $0) }
+    }
+
+    /// 检测当前进程是否具备完全磁盘访问权限（只读探针 ~/Library/Safari）
+    public static func hasFullDiskAccess() -> Bool {
+        let probe = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Safari")
+        return FileManager.default.isReadableFile(atPath: probe.path)
+    }
+}
