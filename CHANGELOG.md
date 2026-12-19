@@ -9,6 +9,7 @@ All notable changes to **Wayfinder** are documented in this file.
 - One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
 
 ### Changed
+- Hidden Recent Folders, Locations, Tags, and Folder Tree sidebar sections by default (showing only Quick Access), with toggles available in Settings (`Cmd+,`).
 - Removed redundant trailing color dot on colored Quick Access sidebar rows while keeping colored folder icons and selection tints.
 
 ## [0.1.0] - 2026-12-19

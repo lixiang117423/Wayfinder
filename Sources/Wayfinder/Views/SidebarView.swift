@@ -40,12 +40,18 @@ public struct SidebarView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
                 favoritesSection
-                if !store.recentFolders.isEmpty {
+                if store.preferences.showSidebarRecentFolders && !store.recentFolders.isEmpty {
                     recentSection
                 }
-                volumesSection
-                tagsSection
-                folderTreeSection
+                if store.preferences.showSidebarLocations {
+                    volumesSection
+                }
+                if store.preferences.showSidebarTags {
+                    tagsSection
+                }
+                if store.preferences.showSidebarFolderTree {
+                    folderTreeSection
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 10)

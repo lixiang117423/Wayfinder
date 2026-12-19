@@ -536,8 +536,29 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var preferredTerminalApp: String = "Terminal"
     public var preferredEditorApp: String = "Visual Studio Code"
     public var defaultFoldersFirst: Bool = true
+    public var showSidebarRecentFolders: Bool = false
+    public var showSidebarLocations: Bool = false
+    public var showSidebarTags: Bool = false
+    public var showSidebarFolderTree: Bool = false
 
     public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .zhHans
+        self.returnKeyBehavior = try c.decodeIfPresent(ReturnKeyBehavior.self, forKey: .returnKeyBehavior) ?? .rename
+        self.doubleClickEmptyGoesUp = try c.decodeIfPresent(Bool.self, forKey: .doubleClickEmptyGoesUp) ?? true
+        self.extractArchivesOnDoubleClick = try c.decodeIfPresent(Bool.self, forKey: .extractArchivesOnDoubleClick) ?? true
+        self.showFileExtensions = try c.decodeIfPresent(Bool.self, forKey: .showFileExtensions) ?? true
+        self.rememberSessionOnRestart = try c.decodeIfPresent(Bool.self, forKey: .rememberSessionOnRestart) ?? true
+        self.preferredTerminalApp = try c.decodeIfPresent(String.self, forKey: .preferredTerminalApp) ?? "Terminal"
+        self.preferredEditorApp = try c.decodeIfPresent(String.self, forKey: .preferredEditorApp) ?? "Visual Studio Code"
+        self.defaultFoldersFirst = try c.decodeIfPresent(Bool.self, forKey: .defaultFoldersFirst) ?? true
+        self.showSidebarRecentFolders = try c.decodeIfPresent(Bool.self, forKey: .showSidebarRecentFolders) ?? false
+        self.showSidebarLocations = try c.decodeIfPresent(Bool.self, forKey: .showSidebarLocations) ?? false
+        self.showSidebarTags = try c.decodeIfPresent(Bool.self, forKey: .showSidebarTags) ?? false
+        self.showSidebarFolderTree = try c.decodeIfPresent(Bool.self, forKey: .showSidebarFolderTree) ?? false
+    }
 }
 
 /// 每目录独立视图记忆

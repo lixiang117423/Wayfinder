@@ -623,6 +623,13 @@ public struct SettingsView: View {
                 Toggle(store.t("默认保持文件夹置顶", "Keep folders on top by default"), isOn: $store.preferences.defaultFoldersFirst)
             }
 
+            Section(store.t("侧边栏分区（默认仅显示快速访问）", "Sidebar Sections (Quick Access Only by Default)")) {
+                Toggle(store.t("显示「最近访问」", "Show Recent Folders"), isOn: $store.preferences.showSidebarRecentFolders)
+                Toggle(store.t("显示「磁盘位置」", "Show Locations"), isOn: $store.preferences.showSidebarLocations)
+                Toggle(store.t("显示「标签」", "Show Tags"), isOn: $store.preferences.showSidebarTags)
+                Toggle(store.t("显示「文件夹树」", "Show Folder Tree"), isOn: $store.preferences.showSidebarFolderTree)
+            }
+
             Section(store.t("外部工具", "External Tools")) {
                 Picker(store.t("默认终端", "Preferred Terminal"), selection: $store.preferences.preferredTerminalApp) {
                     ForEach(terminals.isEmpty ? ["Terminal"] : terminals, id: \.self) { app in
