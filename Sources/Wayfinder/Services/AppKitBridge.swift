@@ -106,6 +106,10 @@ public enum AppActions {
         pb.writeObjects(urls as [NSURL])
     }
 
+    public static func currentPasteboardChangeCount() -> Int {
+        NSPasteboard.general.changeCount
+    }
+
     public static func readFileURLsFromPasteboard() -> [URL] {
         let pb = NSPasteboard.general
         let classes: [AnyClass] = [NSURL.self]
@@ -430,6 +434,20 @@ public final class KeyboardEventMonitor {
             return event
         }
 
+        // Option + 左/右/上方向键：Explorer 风格后退 / 前进 / 上一级别名
+        if keyCode == 123 && flags == .option {
+            store.activeTab.goBack()
+            return nil
+        }
+        if keyCode == 124 && flags == .option {
+            store.activeTab.goForward()
+            return nil
+        }
+        if keyCode == 126 && flags == .option {
+            store.activeTab.goUp()
+            return nil
+        }
+
         // 左/右方向键：在主窗口树形列表中收起/展开文件夹
         if keyCode == 124 && flags.isEmpty {
             store.activeTab.handleRightArrowTreeNavigation()
@@ -464,8 +482,8 @@ public final class KeyboardEventMonitor {
             }
         }
 
-        // Cmd + Backspace (51): 安全移入废纸篓
-        if keyCode == 51 && flags == .command {
+        // Cmd + Backspace (51) 或前向 Delete (117)：安全移入废纸篓（永不直接 rm）
+        if (keyCode == 51 && flags == .command) || (keyCode == 117 && flags.isEmpty) {
             if !store.activeTab.selectedIDs.isEmpty {
                 store.moveSelectedToTrash()
                 return nil

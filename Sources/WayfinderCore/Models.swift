@@ -80,6 +80,7 @@ public struct FileItem: Identifiable, Hashable, Sendable {
     public let isHidden: Bool
     public let isSymbolicLink: Bool
     public let isReadable: Bool
+    public let isCloudPlaceholder: Bool
     public let symlinkTarget: String?
     public let fileSize: Int64?
     public let creationDate: Date?
@@ -107,6 +108,7 @@ public struct FileItem: Identifiable, Hashable, Sendable {
         isHidden: Bool = false,
         isSymbolicLink: Bool = false,
         isReadable: Bool = true,
+        isCloudPlaceholder: Bool = false,
         symlinkTarget: String? = nil,
         fileSize: Int64? = nil,
         creationDate: Date? = nil,
@@ -138,6 +140,7 @@ public struct FileItem: Identifiable, Hashable, Sendable {
         self.isHidden = isHidden
         self.isSymbolicLink = isSymbolicLink
         self.isReadable = isReadable
+        self.isCloudPlaceholder = isCloudPlaceholder
         self.symlinkTarget = symlinkTarget
         self.fileSize = fileSize
         self.creationDate = creationDate
@@ -286,18 +289,56 @@ public enum ClipboardOperation: String, Codable, Sendable {
     case cut
 }
 
-/// 内部文件剪贴板状态
+/// 内部文件剪贴板状态（绑定系统剪贴板 changeCount，避免其他应用覆盖剪贴板后误执行旧剪切）
 public struct FileClipboard: Equatable, Sendable {
     public let urls: [URL]
     public let operation: ClipboardOperation
+    public let pasteboardChangeCount: Int?
 
-    public init(urls: [URL], operation: ClipboardOperation) {
+    public init(urls: [URL], operation: ClipboardOperation, pasteboardChangeCount: Int? = nil) {
         self.urls = urls
         self.operation = operation
+        self.pasteboardChangeCount = pasteboardChangeCount
     }
 
     public var urlSet: Set<URL> {
         Set(urls.map { $0.standardizedFileURL })
+    }
+
+    /// 解析最终粘贴源与操作模式：若系统剪贴板已被外部应用改写（changeCount 变化），剪切安全退化为复制或采用外部文件列表
+    public static func resolvePaste(
+        internalClipboard: FileClipboard?,
+        pasteboardURLs: [URL],
+        currentChangeCount: Int?
+    ) -> (urls: [URL], isMove: Bool)? {
+        let stdPasteboard = pasteboardURLs.map(\.standardizedFileURL)
+        if let internalClip = internalClipboard, !internalClip.urls.isEmpty {
+            let changeCountMatches: Bool = {
+                guard let recorded = internalClip.pasteboardChangeCount,
+                      let current = currentChangeCount else {
+                    return true
+                }
+                return recorded == current
+            }()
+
+            if changeCountMatches && (stdPasteboard.isEmpty || Set(stdPasteboard) == internalClip.urlSet) {
+                return (urls: internalClip.urls, isMove: internalClip.operation == .cut)
+            }
+
+            // 剪贴板已被其他应用改动：若有外部文件 URL 则按安全复制处理；若为纯文本等非文件则绝不误执行旧 Cut
+            if !stdPasteboard.isEmpty {
+                return (urls: stdPasteboard, isMove: false)
+            }
+            if internalClip.operation == .copy {
+                return (urls: internalClip.urls, isMove: false)
+            }
+            return nil
+        }
+
+        if !stdPasteboard.isEmpty {
+            return (urls: stdPasteboard, isMove: false)
+        }
+        return nil
     }
 }
 
@@ -365,29 +406,66 @@ public enum ReversibleAction: Sendable {
     }
 }
 
-/// 后台文件任务状态
+/// 单条传输失败记录（用于任务面板展示失败清单与一键重试）
+public struct FailedTransferItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let sourceURL: URL
+    public let reason: String
+
+    public init(id: UUID = UUID(), sourceURL: URL, reason: String) {
+        self.id = id
+        self.sourceURL = sourceURL
+        self.reason = reason
+    }
+}
+
+/// 跨卷移动校验强度（标准：大小 + 修改时间 + 递归目录项与字节数；严格：附加流式 SHA-256 哈希比对）
+public enum CrossVolumeVerificationMode: String, CaseIterable, Codable, Sendable {
+    case standard
+    case strictSHA256
+}
+
+/// 后台文件任务状态（支持速率显示、取消、失败项清单与一键重试）
 public struct FileTaskRecord: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let title: String
     public var detail: String
     public var progress: Double // 0.0 ... 1.0
+    public var speedText: String?
     public var isCompleted: Bool
+    public var isCancelled: Bool
+    public var isCancellable: Bool
     public var errorMessage: String?
+    public var failedItems: [FailedTransferItem]
+    public var destinationURL: URL?
+    public var isMove: Bool
 
     public init(
         id: UUID = UUID(),
         title: String,
         detail: String = "",
         progress: Double = 0,
+        speedText: String? = nil,
         isCompleted: Bool = false,
-        errorMessage: String? = nil
+        isCancelled: Bool = false,
+        isCancellable: Bool = false,
+        errorMessage: String? = nil,
+        failedItems: [FailedTransferItem] = [],
+        destinationURL: URL? = nil,
+        isMove: Bool = false
     ) {
         self.id = id
         self.title = title
         self.detail = detail
         self.progress = progress
+        self.speedText = speedText
         self.isCompleted = isCompleted
+        self.isCancelled = isCancelled
+        self.isCancellable = isCancellable
         self.errorMessage = errorMessage
+        self.failedItems = failedItems
+        self.destinationURL = destinationURL
+        self.isMove = isMove
     }
 }
 
@@ -565,6 +643,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var preferredEditorApp: String = "Visual Studio Code"
     public var defaultFoldersFirst: Bool = true
     public var lockRightPaneToDownloads: Bool = true
+    public var crossVolumeVerification: CrossVolumeVerificationMode = .standard
     public var showSidebarRecentFolders: Bool = false
     public var showSidebarLocations: Bool = false
     public var showSidebarTags: Bool = false
@@ -585,6 +664,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.preferredEditorApp = try c.decodeIfPresent(String.self, forKey: .preferredEditorApp) ?? "Visual Studio Code"
         self.defaultFoldersFirst = try c.decodeIfPresent(Bool.self, forKey: .defaultFoldersFirst) ?? true
         self.lockRightPaneToDownloads = try c.decodeIfPresent(Bool.self, forKey: .lockRightPaneToDownloads) ?? true
+        self.crossVolumeVerification = try c.decodeIfPresent(CrossVolumeVerificationMode.self, forKey: .crossVolumeVerification) ?? .standard
         self.showSidebarRecentFolders = try c.decodeIfPresent(Bool.self, forKey: .showSidebarRecentFolders) ?? false
         self.showSidebarLocations = try c.decodeIfPresent(Bool.self, forKey: .showSidebarLocations) ?? false
         self.showSidebarTags = try c.decodeIfPresent(Bool.self, forKey: .showSidebarTags) ?? false

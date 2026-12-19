@@ -361,6 +361,7 @@ private struct TabContentView: View {
     @State private var lastTapItemID: FileID? = nil
     @State private var lastTapTime: CFTimeInterval = 0
     @State private var lastEmptyTapTime: CFTimeInterval = 0
+    @State private var lastMarqueeEndTime: CFTimeInterval = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var glassActive: Bool {
@@ -408,6 +409,7 @@ private struct TabContentView: View {
                 marqueeOrigin = nil
                 marqueeCurrent = nil
                 marqueeBaseSelection.removeAll()
+                lastMarqueeEndTime = CACurrentMediaTime()
                 QuickLookCoordinator.shared.refreshIfVisible()
             }
     }
@@ -766,6 +768,10 @@ private struct TabContentView: View {
 
     private func handleEmptyAreaTap() {
         let now = CACurrentMediaTime()
+        // 刚结束拖动框选后 250ms 内屏蔽空白处点击/双击，防止触控板框选误触「双击返上一层」
+        if (now - lastMarqueeEndTime) < 0.25 {
+            return
+        }
         let isDouble = (now - lastEmptyTapTime) <= NSEvent.doubleClickInterval
         QuickLookCoordinator.shared.claimFocus()
         store.activatePane(pane.side)
@@ -1011,6 +1017,18 @@ private struct TabContentView: View {
                     }
                     .buttonStyle(.plain)
                     .help(store.t("收起全部已展开的文件夹 (Cmd+Opt+E)", "Collapse all expanded folders (Cmd+Opt+E)"))
+
+                    if tab.isTreeTruncated {
+                        Label(store.t("已截断", "Truncated"), systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color.orange)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange.opacity(0.14)))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(store.t("目录树超过安全上限（8 层 / 400 文件夹 / 5000 项）已自动截断，未展开分支仍可点击 ▸ 手动展开。", "Tree expansion reached safety cap (8 levels / 400 folders / 5,000 items). Click ▸ on any collapsed folder to expand manually."))
+                    }
                 } else if isTreeMode && tab.hasExpandableFolders {
                     Button {
                         QuickLookCoordinator.shared.claimFocus()
@@ -1581,6 +1599,11 @@ private struct FileRowView: View {
                                 Image(systemName: "lock.fill")
                                     .font(.system(size: 9))
                                     .foregroundStyle(secondaryTextColor)
+                            }
+                            if item.isCloudPlaceholder {
+                                Image(systemName: "icloud.and.arrow.down")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(isSelected && isActivePane ? Color.white : Color.secondary)
                             }
                         }
                         if let rel = item.relativeSubpath {

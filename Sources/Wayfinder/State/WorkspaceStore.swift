@@ -255,6 +255,7 @@ public final class TabState: ObservableObject, Identifiable {
     @Published public var expandedFolderURLs: Set<URL> = []
     @Published public var expandedChildrenCache: [URL: [FileItem]] = [:]
     @Published public var isExpandingTree: Bool = false
+    @Published public var isTreeTruncated: Bool = false
     @Published public var lockedDirectoryURL: URL? = nil
     @Published public var errorMessage: String? = nil
     @Published public var availableSpace: Int64? = nil
@@ -475,6 +476,7 @@ public final class TabState: ObservableObject, Identifiable {
             expandedFolderURLs.removeAll()
             expandedChildrenCache.removeAll()
             isExpandingTree = false
+            isTreeTruncated = false
             expandAllTask?.cancel()
             searchTask?.cancel()
             onNavigate?(validURL)
@@ -758,6 +760,7 @@ public final class TabState: ObservableObject, Identifiable {
                 }
                 self.expandedChildrenCache = snapshot.childrenByFolder
                 self.expandedFolderURLs = snapshot.expandedFolderURLs
+                self.isTreeTruncated = snapshot.reachedLimit
                 self.isExpandingTree = false
                 self.rebuildDerivedState()
                 onComplete?(snapshot)
@@ -768,6 +771,7 @@ public final class TabState: ObservableObject, Identifiable {
     public func collapseAllFolders() {
         expandAllTask?.cancel()
         isExpandingTree = false
+        isTreeTruncated = false
         expandedFolderURLs.removeAll()
         expandedChildrenCache.removeAll()
         rebuildDerivedState()
@@ -1123,6 +1127,8 @@ public final class WorkspaceStore: ObservableObject {
     // 键入定位缓冲
     private var typeAheadBuffer: String = ""
     private var typeAheadResetTask: Task<Void, Never>?
+    private var activeTransferTasks: [UUID: Task<Void, Never>] = [:]
+    private var cancelledTaskIDs: Set<UUID> = []
 
     private let customFavoritesKey = "wayfinder.customFavorites.v1"
     private let orderedFavoritesKey = "wayfinder.favorites.v2"
@@ -1598,40 +1604,49 @@ public final class WorkspaceStore: ObservableObject {
     public func copySelected() {
         let urls = activeTab.selectedItems.map(\.url)
         guard !urls.isEmpty else { return }
-        clipboard = FileClipboard(urls: urls, operation: .copy)
         AppActions.writeFileURLsToPasteboard(urls)
-        showToast("Copied \(urls.count) item\(urls.count == 1 ? "" : "s")")
+        clipboard = FileClipboard(
+            urls: urls,
+            operation: .copy,
+            pasteboardChangeCount: AppActions.currentPasteboardChangeCount()
+        )
+        showToast(t("已复制 \(urls.count) 项", "Copied \(urls.count) item\(urls.count == 1 ? "" : "s")"))
     }
 
     public func cutSelected() {
         let urls = activeTab.selectedItems.map(\.url)
         guard !urls.isEmpty else { return }
-        clipboard = FileClipboard(urls: urls, operation: .cut)
         AppActions.writeFileURLsToPasteboard(urls)
-        showToast("Cut \(urls.count) item\(urls.count == 1 ? "" : "s") — press Cmd+V to move")
+        clipboard = FileClipboard(
+            urls: urls,
+            operation: .cut,
+            pasteboardChangeCount: AppActions.currentPasteboardChangeCount()
+        )
+        showToast(t("已剪切 \(urls.count) 项 — 按 Cmd+V 移动", "Cut \(urls.count) item\(urls.count == 1 ? "" : "s") — press Cmd+V to move"))
     }
 
     public func pasteIntoActiveTab() {
         let destination = activeTab.currentURL
         let pasteboardURLs = AppActions.readFileURLsFromPasteboard()
+        let currentCount = AppActions.currentPasteboardChangeCount()
 
-        let effectiveURLs: [URL]
-        let isCut: Bool
-
-        if let internalClip = clipboard,
-           !internalClip.urls.isEmpty,
-           (pasteboardURLs.isEmpty || Set(pasteboardURLs.map(\.standardizedFileURL)) == internalClip.urlSet) {
-            effectiveURLs = internalClip.urls
-            isCut = (internalClip.operation == .cut)
-        } else if !pasteboardURLs.isEmpty {
-            effectiveURLs = pasteboardURLs
-            isCut = false
-        } else {
-            showToast("Clipboard has no files to paste", isError: true)
+        guard let resolved = FileClipboard.resolvePaste(
+            internalClipboard: clipboard,
+            pasteboardURLs: pasteboardURLs,
+            currentChangeCount: currentCount
+        ) else {
+            if clipboard?.operation == .cut {
+                clipboard = nil
+            }
+            showToast(t("剪贴板中没有可粘贴的文件", "Clipboard has no files to paste"), isError: true)
             return
         }
 
-        transferItems(effectiveURLs, to: destination, isMove: isCut, clearClipboardOnFinish: isCut)
+        if !resolved.isMove && clipboard?.operation == .cut {
+            clipboard = nil
+        }
+
+        transferItems(resolved.urls, to: destination, isMove: resolved.isMove, clearClipboardOnFinish: resolved.isMove)
     }
 
     /// 双栏快捷操作：复制到对侧窗格 (F5)
@@ -1726,7 +1741,7 @@ public final class WorkspaceStore: ObservableObject {
         targetPane.activeTab.select(urls: [item.url])
     }
 
-    /// 带冲突交互弹窗、任务进度与撤销记录的统一复制/移动管线
+    /// 带冲突交互弹窗、异步后台执行、实时速率、可取消、失败清单与一键重试的统一复制/移动管线
     private func transferItems(
         _ sourceURLs: [URL],
         to destination: URL,
@@ -1734,12 +1749,15 @@ public final class WorkspaceStore: ObservableObject {
         clearClipboardOnFinish: Bool
     ) {
         let taskID = UUID()
-        let actionWord = isMove ? "Move" : "Copy"
+        let actionWord = isMove ? t("移动", "Move") : t("复制", "Copy")
         addTask(FileTaskRecord(
             id: taskID,
-            title: "\(actionWord) \(sourceURLs.count) item\(sourceURLs.count == 1 ? "" : "s")",
-            detail: "To \(destination.lastPathComponent)",
-            progress: 0
+            title: "\(actionWord) \(sourceURLs.count) \(t("项", sourceURLs.count == 1 ? "item" : "items"))",
+            detail: "\(t("目标", "To")): \(destination.lastPathComponent)",
+            progress: 0,
+            isCancellable: true,
+            destinationURL: destination.standardizedFileURL,
+            isMove: isMove
         ))
 
         processTransferQueue(
@@ -1750,6 +1768,9 @@ public final class WorkspaceStore: ObservableObject {
             applyAllPolicy: nil,
             movedPairs: [],
             copiedURLs: [],
+            failedItems: [],
+            transferredBytes: 0,
+            startedAt: Date(),
             taskID: taskID,
             clearClipboardOnFinish: clearClipboardOnFinish
         )
@@ -1763,116 +1784,260 @@ public final class WorkspaceStore: ObservableObject {
         applyAllPolicy: ConflictResolution?,
         movedPairs: [(fromURL: URL, toURL: URL)],
         copiedURLs: [URL],
+        failedItems: [FailedTransferItem],
+        transferredBytes: Int64,
+        startedAt: Date,
         taskID: UUID,
         clearClipboardOnFinish: Bool
     ) {
-        var idx = index
-        var moved = movedPairs
-        var copied = copiedURLs
-
-        while idx < sources.count {
-            let src = sources[idx]
-            if applyAllPolicy == nil,
-               let conflict = service.detectConflict(source: src, destinationDirectory: destination, isMove: isMove) {
-                let remaining = sources.count - idx - 1
-                pendingConflict = PendingConflictContext(
-                    conflict: conflict,
-                    remainingCount: remaining,
-                    onResolve: { [weak self] resolution, applyToAll in
-                        guard let self else { return }
-                        self.pendingConflict = nil
-                        self.executeSingleTransfer(
-                            src: src,
-                            destination: destination,
-                            isMove: isMove,
-                            resolution: resolution,
-                            moved: &moved,
-                            copied: &copied
-                        )
-                        self.updateTaskProgress(
-                            id: taskID,
-                            progress: Double(idx + 1) / Double(max(1, sources.count)),
-                            detail: src.lastPathComponent
-                        )
-                        self.processTransferQueue(
-                            sources: sources,
-                            index: idx + 1,
-                            destination: destination,
-                            isMove: isMove,
-                            applyAllPolicy: applyToAll ? resolution : nil,
-                            movedPairs: moved,
-                            copiedURLs: copied,
-                            taskID: taskID,
-                            clearClipboardOnFinish: clearClipboardOnFinish
-                        )
-                    }
-                )
-                return
-            }
-
-            let policy = applyAllPolicy ?? .keepBoth
-            executeSingleTransfer(
-                src: src,
+        if cancelledTaskIDs.contains(taskID) {
+            finishTransferBatch(
+                taskID: taskID,
                 destination: destination,
                 isMove: isMove,
-                resolution: policy,
-                moved: &moved,
-                copied: &copied
+                moved: movedPairs,
+                copied: copiedURLs,
+                failed: failedItems,
+                wasCancelled: true,
+                clearClipboardOnFinish: false
             )
-            idx += 1
-            updateTaskProgress(
-                id: taskID,
-                progress: Double(idx) / Double(max(1, sources.count)),
-                detail: src.lastPathComponent
-            )
+            return
         }
 
-        // 全部完成
-        if clearClipboardOnFinish {
+        guard index < sources.count else {
+            finishTransferBatch(
+                taskID: taskID,
+                destination: destination,
+                isMove: isMove,
+                moved: movedPairs,
+                copied: copiedURLs,
+                failed: failedItems,
+                wasCancelled: false,
+                clearClipboardOnFinish: clearClipboardOnFinish
+            )
+            return
+        }
+
+        let src = sources[index]
+        if applyAllPolicy == nil,
+           let conflict = service.detectConflict(source: src, destinationDirectory: destination, isMove: isMove) {
+            let remaining = sources.count - index - 1
+            pendingConflict = PendingConflictContext(
+                conflict: conflict,
+                remainingCount: remaining,
+                onResolve: { [weak self] resolution, applyToAll in
+                    guard let self else { return }
+                    self.pendingConflict = nil
+                    self.runAsyncSingleTransfer(
+                        sources: sources,
+                        index: index,
+                        destination: destination,
+                        isMove: isMove,
+                        resolution: resolution,
+                        nextApplyAllPolicy: applyToAll ? resolution : nil,
+                        movedPairs: movedPairs,
+                        copiedURLs: copiedURLs,
+                        failedItems: failedItems,
+                        transferredBytes: transferredBytes,
+                        startedAt: startedAt,
+                        taskID: taskID,
+                        clearClipboardOnFinish: clearClipboardOnFinish
+                    )
+                }
+            )
+            return
+        }
+
+        let policy = applyAllPolicy ?? .keepBoth
+        runAsyncSingleTransfer(
+            sources: sources,
+            index: index,
+            destination: destination,
+            isMove: isMove,
+            resolution: policy,
+            nextApplyAllPolicy: applyAllPolicy,
+            movedPairs: movedPairs,
+            copiedURLs: copiedURLs,
+            failedItems: failedItems,
+            transferredBytes: transferredBytes,
+            startedAt: startedAt,
+            taskID: taskID,
+            clearClipboardOnFinish: clearClipboardOnFinish
+        )
+    }
+
+    private func runAsyncSingleTransfer(
+        sources: [URL],
+        index: Int,
+        destination: URL,
+        isMove: Bool,
+        resolution: ConflictResolution,
+        nextApplyAllPolicy: ConflictResolution?,
+        movedPairs: [(fromURL: URL, toURL: URL)],
+        copiedURLs: [URL],
+        failedItems: [FailedTransferItem],
+        transferredBytes: Int64,
+        startedAt: Date,
+        taskID: UUID,
+        clearClipboardOnFinish: Bool
+    ) {
+        let src = sources[index]
+        let svc = service
+        let verifyMode = preferences.crossVolumeVerification
+        let estimatedBytes = Int64((try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+
+        updateTaskProgress(
+            id: taskID,
+            progress: Double(index) / Double(max(1, sources.count)),
+            detail: src.lastPathComponent,
+            speedText: nil
+        )
+
+        let worker = Task.detached(priority: .userInitiated) { () -> Result<URL?, Error> in
+            do {
+                if isMove {
+                    let result = try svc.moveItem(src, to: destination, resolution: resolution, verificationMode: verifyMode)
+                    return .success(result)
+                } else {
+                    let result = try svc.copyItem(src, to: destination, resolution: resolution)
+                    return .success(result)
+                }
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        activeTransferTasks[taskID] = Task { @MainActor [weak self] in
+            let outcome = await worker.value
+            guard let self else { return }
+            self.activeTransferTasks.removeValue(forKey: taskID)
+
+            var moved = movedPairs
+            var copied = copiedURLs
+            var failed = failedItems
+            var bytes = transferredBytes
+
+            switch outcome {
+            case .success(let maybeURL):
+                bytes += estimatedBytes
+                if let url = maybeURL {
+                    if isMove {
+                        if url != src.standardizedFileURL {
+                            moved.append((fromURL: src.standardizedFileURL, toURL: url))
+                        }
+                    } else {
+                        copied.append(url)
+                    }
+                }
+            case .failure(let error):
+                failed.append(FailedTransferItem(sourceURL: src, reason: error.localizedDescription))
+            }
+
+            let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
+            let speedStr: String? = bytes > 0 ? "\(ByteFormatters.format(Int64(Double(bytes) / elapsed)))/s" : nil
+            self.updateTaskProgress(
+                id: taskID,
+                progress: Double(index + 1) / Double(max(1, sources.count)),
+                detail: src.lastPathComponent,
+                speedText: speedStr
+            )
+
+            self.processTransferQueue(
+                sources: sources,
+                index: index + 1,
+                destination: destination,
+                isMove: isMove,
+                applyAllPolicy: nextApplyAllPolicy,
+                movedPairs: moved,
+                copiedURLs: copied,
+                failedItems: failed,
+                transferredBytes: bytes,
+                startedAt: startedAt,
+                taskID: taskID,
+                clearClipboardOnFinish: clearClipboardOnFinish
+            )
+        }
+    }
+
+    private func finishTransferBatch(
+        taskID: UUID,
+        destination: URL,
+        isMove: Bool,
+        moved: [(fromURL: URL, toURL: URL)],
+        copied: [URL],
+        failed: [FailedTransferItem],
+        wasCancelled: Bool,
+        clearClipboardOnFinish: Bool
+    ) {
+        cancelledTaskIDs.remove(taskID)
+        activeTransferTasks.removeValue(forKey: taskID)
+
+        if clearClipboardOnFinish && failed.isEmpty && !wasCancelled {
             clipboard = nil
         }
 
         if isMove && !moved.isEmpty {
             undoStack.record(.move(pairs: moved))
-            showToast("Moved \(moved.count) item\(moved.count == 1 ? "" : "s")")
         } else if !isMove && !copied.isEmpty {
             undoStack.record(.copy(createdURLs: copied))
-            showToast("Copied \(copied.count) item\(copied.count == 1 ? "" : "s")")
         }
 
-        completeTask(id: taskID, detail: "Completed")
+        if let idx = tasks.firstIndex(where: { $0.id == taskID }) {
+            tasks[idx].isCompleted = true
+            tasks[idx].isCancelled = wasCancelled
+            tasks[idx].isCancellable = false
+            tasks[idx].failedItems = failed
+            tasks[idx].speedText = nil
+            if wasCancelled {
+                tasks[idx].detail = t("已取消", "Cancelled")
+            } else if !failed.isEmpty {
+                tasks[idx].progress = 1.0
+                tasks[idx].errorMessage = t("\(failed.count) 项失败", "\(failed.count) failed")
+                tasks[idx].detail = t("部分失败，可点击重试", "Completed with failures")
+            } else {
+                tasks[idx].progress = 1.0
+                tasks[idx].detail = t("已完成", "Completed")
+            }
+        }
+
+        if wasCancelled {
+            showToast(t("已取消传输任务", "Transfer cancelled"), isError: true)
+        } else if !failed.isEmpty {
+            showToast(t("传输完成，但有 \(failed.count) 项失败（可在底部任务面板重试）", "Finished with \(failed.count) failed item(s)"), isError: true)
+        } else if isMove && !moved.isEmpty {
+            showToast(t("已移动 \(moved.count) 项", "Moved \(moved.count) item\(moved.count == 1 ? "" : "s")"))
+        } else if !isMove && !copied.isEmpty {
+            showToast(t("已复制 \(copied.count) 项", "Copied \(copied.count) item\(copied.count == 1 ? "" : "s")"))
+        }
+
         refreshAllPanes()
 
         let resultURLs = isMove ? moved.map(\.toURL) : copied
-        if activeTab.currentURL == destination.standardizedFileURL {
-            activeTab.select(urls: resultURLs)
-        } else if inactivePane.activeTab.currentURL == destination.standardizedFileURL {
-            inactivePane.activeTab.select(urls: resultURLs)
+        if !resultURLs.isEmpty {
+            if activeTab.currentURL == destination.standardizedFileURL {
+                activeTab.select(urls: resultURLs)
+            } else if inactivePane.activeTab.currentURL == destination.standardizedFileURL {
+                inactivePane.activeTab.select(urls: resultURLs)
+            }
         }
     }
 
-    private func executeSingleTransfer(
-        src: URL,
-        destination: URL,
-        isMove: Bool,
-        resolution: ConflictResolution,
-        moved: inout [(fromURL: URL, toURL: URL)],
-        copied: inout [URL]
-    ) {
-        do {
-            if isMove {
-                if let result = try service.moveItem(src, to: destination, resolution: resolution),
-                   result != src.standardizedFileURL {
-                    moved.append((fromURL: src.standardizedFileURL, toURL: result))
-                }
-            } else {
-                if let result = try service.copyItem(src, to: destination, resolution: resolution) {
-                    copied.append(result)
-                }
-            }
-        } catch {
-            showToast(error.localizedDescription, isError: true)
+    /// 取消正在执行的传输任务（当前单文件安全写完后立即停止剩余队列）
+    public func cancelTask(id: UUID) {
+        cancelledTaskIDs.insert(id)
+        if let idx = tasks.firstIndex(where: { $0.id == id }) {
+            tasks[idx].detail = t("正在取消...", "Cancelling...")
+            tasks[idx].isCancellable = false
         }
+    }
+
+    /// 仅针对失败项发起一键重试
+    public func retryFailedTask(id: UUID) {
+        guard let task = tasks.first(where: { $0.id == id }),
+              let dest = task.destinationURL,
+              !task.failedItems.isEmpty else { return }
+        let failedURLs = task.failedItems.map(\.sourceURL)
+        transferItems(failedURLs, to: dest, isMove: task.isMove, clearClipboardOnFinish: false)
     }
 
     // MARK: - 撤销与重做
@@ -2182,10 +2347,13 @@ public final class WorkspaceStore: ObservableObject {
         }
     }
 
-    private func updateTaskProgress(id: UUID, progress: Double, detail: String) {
+    private func updateTaskProgress(id: UUID, progress: Double, detail: String, speedText: String? = nil) {
         if let idx = tasks.firstIndex(where: { $0.id == id }) {
             tasks[idx].progress = progress
             tasks[idx].detail = detail
+            if let speedText {
+                tasks[idx].speedText = speedText
+            }
         }
     }
 

@@ -540,12 +540,27 @@ public struct TaskPanelPopoverView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(store.tasks) { task in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
                                     Text(task.title)
                                         .font(.system(size: 12, weight: .medium))
                                     Spacer()
-                                    if let err = task.errorMessage {
+                                    if let speed = task.speedText, !task.isCompleted {
+                                        Text(speed)
+                                            .font(.system(size: 10, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if !task.isCompleted && task.isCancellable {
+                                        Button(store.t("取消", "Cancel")) {
+                                            store.cancelTask(id: task.id)
+                                        }
+                                        .buttonStyle(.link)
+                                        .font(.system(size: 10.5))
+                                    } else if task.isCancelled {
+                                        Text(store.t("已取消", "Cancelled"))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(.orange)
+                                    } else if let err = task.errorMessage {
                                         Text(err)
                                             .font(.system(size: 10.5))
                                             .foregroundStyle(.red)
@@ -564,6 +579,29 @@ public struct TaskPanelPopoverView: View {
                                 if !task.isCompleted {
                                     ProgressView(value: task.progress)
                                         .progressViewStyle(.linear)
+                                }
+                                if !task.failedItems.isEmpty {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        ForEach(task.failedItems.prefix(4)) { failed in
+                                            Text("• \(failed.sourceURL.lastPathComponent): \(failed.reason)")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.red)
+                                                .lineLimit(2)
+                                        }
+                                        if task.failedItems.count > 4 {
+                                            Text(store.t("…另有 \(task.failedItems.count - 4) 项失败", "…and \(task.failedItems.count - 4) more"))
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if task.destinationURL != nil {
+                                            Button(store.t("重试失败项 (\(task.failedItems.count))", "Retry Failed (\(task.failedItems.count))")) {
+                                                store.retryFailedTask(id: task.id)
+                                            }
+                                            .buttonStyle(.link)
+                                            .font(.system(size: 10.5, weight: .medium))
+                                        }
+                                    }
+                                    .padding(.top, 2)
                                 }
                             }
                             .padding(8)
@@ -642,6 +680,20 @@ public struct SettingsView: View {
                 Toggle(store.t("显示「文件夹树」", "Show Folder Tree"), isOn: $store.preferences.showSidebarFolderTree)
             }
 
+            Section(store.t("数据安全与搜索后端", "Data Safety & Search Backend")) {
+                Picker(store.t("跨卷移动校验强度", "Cross-Volume Move Verification"), selection: $store.preferences.crossVolumeVerification) {
+                    Text(store.t("标准（大小 + 修改时间 + 目录项）", "Standard (Size + Mtime + Tree)")).tag(CrossVolumeVerificationMode.standard)
+                    Text(store.t("严格（流式 SHA-256，推荐 NAS）", "Strict (Streaming SHA-256, Best for NAS)")).tag(CrossVolumeVerificationMode.strictSHA256)
+                }
+                HStack {
+                    Text(store.t("子目录搜索后端", "Subfolder Search Backend"))
+                    Spacer()
+                    Text(SearchEngine.activeSubfolderBackendDescription())
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section(store.t("外部工具", "External Tools")) {
                 Picker(store.t("默认终端", "Preferred Terminal"), selection: $store.preferences.preferredTerminalApp) {
                     ForEach(terminals.isEmpty ? ["Terminal"] : terminals, id: \.self) { app in
@@ -684,6 +736,9 @@ public struct SettingsView: View {
                             }
                         }
                     }
+                    Text(store.t("安全提示：默认关闭。若启用后应用启动异常，下次启动会自动回退为访达；也可随时在终端执行 `defaults delete -g NSFileViewer` 一键恢复。", "Safety note: Off by default. If launch fails while enabled, Wayfinder auto-restores Finder on next launch; or run `defaults delete -g NSFileViewer` in Terminal anytime."))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
                 }
 
                 HStack {

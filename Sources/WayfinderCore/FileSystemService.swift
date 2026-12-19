@@ -143,6 +143,18 @@ public final class FileSystemService: @unchecked Sendable {
         let typeDescription = values?.localizedTypeDescription
             ?? (isDirectory ? "Folder" : "Document")
         let name = values?.name ?? standardized.lastPathComponent
+        let isCloudPlaceholder: Bool = {
+            if name.hasPrefix(".") && name.hasSuffix(".icloud") {
+                return true
+            }
+            if let vals = try? standardized.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]),
+               vals.isUbiquitousItem == true,
+               let status = vals.ubiquitousItemDownloadingStatus,
+               status == .notDownloaded {
+                return true
+            }
+            return false
+        }()
 
         let rawTagNames = (try? (standardized as NSURL).resourceValues(forKeys: [.tagNamesKey])[.tagNamesKey] as? [String]) ?? []
         let tags = rawTagNames.map { FinderTag(name: $0, colorIndex: FinderTag.inferredColorIndex(for: $0)) }
@@ -157,6 +169,7 @@ public final class FileSystemService: @unchecked Sendable {
             isHidden: isHidden,
             isSymbolicLink: isSymbolicLink,
             isReadable: isReadable,
+            isCloudPlaceholder: isCloudPlaceholder,
             symlinkTarget: symlinkTarget,
             fileSize: fileSize,
             creationDate: values?.creationDate,
@@ -449,11 +462,12 @@ public final class FileSystemService: @unchecked Sendable {
         return created
     }
 
-    /// 按冲突策略安全移动单个条目（同卷原子移动，跨卷复制校验后再移源，替换时旧文件安全入废纸篓）
+    /// 按冲突策略安全移动单个条目（同卷原子移动，跨卷复制并执行完整性校验后再移源，替换时旧文件安全入废纸篓）
     public func moveItem(
         _ source: URL,
         to destinationDirectory: URL,
-        resolution: ConflictResolution = .keepBoth
+        resolution: ConflictResolution = .keepBoth,
+        verificationMode: CrossVolumeVerificationMode = .standard
     ) throws -> URL? {
         let validDest = try validateDirectory(destinationDirectory)
         let src = source.standardizedFileURL
@@ -480,7 +494,7 @@ public final class FileSystemService: @unchecked Sendable {
             target = directTarget
         }
 
-        try SystemIntegrationService.safeMoveItem(from: src, to: target)
+        try SystemIntegrationService.safeMoveItem(from: src, to: target, verificationMode: verificationMode)
         return target.standardizedFileURL
     }
 

@@ -9,16 +9,19 @@ public final class DirectoryWatcher {
     private var debounceWorkItem: DispatchWorkItem?
     private let queue = DispatchQueue(label: "com.wayfinder.directorywatcher", qos: .utility)
     private let debounceInterval: TimeInterval
+    private let maxStormCoalesceInterval: TimeInterval
+    private var burstStartTime: Date?
 
-    public init(debounceInterval: TimeInterval = 0.25) {
+    public init(debounceInterval: TimeInterval = 0.28, maxStormCoalesceInterval: TimeInterval = 1.2) {
         self.debounceInterval = debounceInterval
+        self.maxStormCoalesceInterval = maxStormCoalesceInterval
     }
 
     deinit {
         stop()
     }
 
-    /// 开始监听指定目录的写入/重命名/删除事件
+    /// 开始监听指定目录的写入/重命名/删除事件（内置事件风暴防抖与最长合并窗口）
     public func watch(url: URL, onChange: @escaping @Sendable () -> Void) {
         stop()
 
@@ -34,8 +37,21 @@ public final class DirectoryWatcher {
 
         src.setEventHandler { [weak self] in
             guard let self else { return }
+            let now = Date()
+            if let start = self.burstStartTime, now.timeIntervalSince(start) >= self.maxStormCoalesceInterval {
+                // 持续高并发写入风暴（如 rsync/构建）期间，按上限周期性刷一次避免永远饥饿
+                self.debounceWorkItem?.cancel()
+                self.debounceWorkItem = nil
+                self.burstStartTime = nil
+                onChange()
+                return
+            }
+            if self.burstStartTime == nil {
+                self.burstStartTime = now
+            }
             self.debounceWorkItem?.cancel()
-            let work = DispatchWorkItem {
+            let work = DispatchWorkItem { [weak self] in
+                self?.burstStartTime = nil
                 onChange()
             }
             self.debounceWorkItem = work

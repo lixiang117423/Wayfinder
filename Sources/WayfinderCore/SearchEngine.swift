@@ -181,18 +181,27 @@ public enum SearchEngine {
         return components.url
     }
 
+    /// 当前子目录搜索后端说明（用于设置页透明度展示）
+    public static func activeSubfolderBackendDescription() -> String {
+        if let fdPath = fdExecutablePath() {
+            return "fd (\(fdPath))"
+        }
+        return "Native Swift Fallback"
+    }
+
     /// 极速子目录搜索：优先使用 fd（支持模糊正则与大目录极速遍历），缺失时自动回退原生 enumerator
     public static func fastSubfolderSearch(
         in rootURL: URL,
         query: String,
         showHidden: Bool,
         maxResults: Int = 400,
+        preferFD: Bool = true,
         service: FileSystemService = .shared
     ) async -> [FileItem] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        if let fdPath = fdExecutablePath() {
+        if preferFD, let fdPath = fdExecutablePath() {
             let fdHits = await runFDSearch(
                 fdPath: fdPath,
                 in: rootURL,

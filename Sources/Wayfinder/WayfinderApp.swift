@@ -10,9 +10,24 @@ final class WayfinderAppDelegate: NSObject, NSApplicationDelegate {
     private var pendingOpenURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let recoveredFinder = SystemIntegrationService.recoverFileViewerIfPreviousLaunchFailed()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         flushPendingURLs()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            SystemIntegrationService.markLaunchCompleted()
+            if recoveredFinder, let store = self.store {
+                Task { @MainActor in
+                    store.showToast(
+                        store.t(
+                            "检测到上次启动异常，已自动将默认文件查看器安全恢复为系统访达",
+                            "Recovered default file viewer back to macOS Finder after previous launch failure"
+                        ),
+                        isError: true
+                    )
+                }
+            }
+        }
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {

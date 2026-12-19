@@ -35,10 +35,27 @@ public final class UndoStack: @unchecked Sendable {
 
         switch action {
         case .rename(let oldURL, let newURL):
+            guard fm.fileExists(atPath: newURL.path) else {
+                throw WayfinderError.operationFailed("Cannot undo rename: \"\(newURL.lastPathComponent)\" was moved or modified externally.")
+            }
+            let isCaseOnly = oldURL.standardizedFileURL.path.lowercased() == newURL.standardizedFileURL.path.lowercased()
+            if !isCaseOnly && fm.fileExists(atPath: oldURL.path) {
+                throw WayfinderError.destinationConflict(oldURL.lastPathComponent)
+            }
             try fm.moveItem(at: newURL, to: oldURL)
             redoAction = .rename(oldURL: oldURL, newURL: newURL)
 
         case .batchRename(let pairs):
+            let newPathSet = Set(pairs.map { $0.newURL.standardizedFileURL.path })
+            for pair in pairs {
+                guard fm.fileExists(atPath: pair.newURL.path) else {
+                    throw WayfinderError.operationFailed("Cannot undo batch rename: \"\(pair.newURL.lastPathComponent)\" is missing.")
+                }
+                let oldStd = pair.oldURL.standardizedFileURL.path
+                if !newPathSet.contains(oldStd) && fm.fileExists(atPath: oldStd) {
+                    throw WayfinderError.destinationConflict(pair.oldURL.lastPathComponent)
+                }
+            }
             // 逆序还原，防止链式重名冲突
             for pair in pairs.reversed() {
                 try fm.moveItem(at: pair.newURL, to: pair.oldURL)
@@ -48,6 +65,9 @@ public final class UndoStack: @unchecked Sendable {
         case .move(let pairs):
             var restored: [(fromURL: URL, toURL: URL)] = []
             for pair in pairs.reversed() {
+                guard fm.fileExists(atPath: pair.toURL.path) else {
+                    throw WayfinderError.operationFailed("Cannot undo move: \"\(pair.toURL.lastPathComponent)\" was moved or deleted externally.")
+                }
                 let target = fm.fileExists(atPath: pair.fromURL.path)
                     ? service.uniqueDestinationURL(for: pair.fromURL.lastPathComponent, in: pair.fromURL.deletingLastPathComponent())
                     : pair.fromURL
@@ -107,6 +127,13 @@ public final class UndoStack: @unchecked Sendable {
 
         switch action {
         case .rename(let oldURL, let newURL):
+            guard fm.fileExists(atPath: oldURL.path) else {
+                throw WayfinderError.operationFailed("Cannot redo rename: \"\(oldURL.lastPathComponent)\" is missing.")
+            }
+            let isCaseOnly = oldURL.standardizedFileURL.path.lowercased() == newURL.standardizedFileURL.path.lowercased()
+            if !isCaseOnly && fm.fileExists(atPath: newURL.path) {
+                throw WayfinderError.destinationConflict(newURL.lastPathComponent)
+            }
             try fm.moveItem(at: oldURL, to: newURL)
             undoAction = .rename(oldURL: oldURL, newURL: newURL)
 
