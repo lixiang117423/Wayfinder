@@ -4,6 +4,10 @@ All notable changes to **Wayfinder** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Raycast-style search engine (`SearchEngine` + `FuzzySearchScorer`): multi-token & fuzzy subsequence matching, recency + relevance ranking, Whole-Mac Spotlight search (`Cmd+Opt+F`), `fd`-accelerated subfolder search with native fallback, and "Jump to Containing Folder" for search hits.
+- One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
+
 ### Changed
 - Removed redundant trailing color dot on colored Quick Access sidebar rows while keeping colored folder icons and selection tints.
 

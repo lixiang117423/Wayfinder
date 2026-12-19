@@ -87,6 +87,13 @@ public enum AppActions {
         }
     }
 
+    /// 通过官方 Deeplink 拉起 Raycast 文件搜索窗口并预填关键词
+    @discardableResult
+    public static func searchInRaycast(query: String) -> Bool {
+        guard let url = SearchEngine.raycastFileSearchURL(query: query) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+
     public static func copyTextToPasteboard(_ text: String) {
         let pb = NSPasteboard.general
         pb.clearContents()

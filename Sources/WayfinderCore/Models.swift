@@ -222,25 +222,28 @@ public enum FileViewMode: String, CaseIterable, Codable, Sendable {
     }
 }
 
-/// 搜索范围模式
+/// 搜索范围模式（支持当前模糊筛选、fd 子目录极速、目录聚焦与全盘类 Raycast 聚焦）
 public enum SearchScope: String, CaseIterable, Codable, Sendable {
     case currentFolder
     case subfolders
-    case spotlight
+    case spotlightLocal
+    case spotlightGlobal
 
     public var displayTitle: String {
         switch self {
         case .currentFolder: return "Filter"
-        case .subfolders: return "Subfolders"
-        case .spotlight: return "Spotlight"
+        case .subfolders: return "Subfolders (fd)"
+        case .spotlightLocal: return "Spotlight Here"
+        case .spotlightGlobal: return "Whole Mac"
         }
     }
 
     public var placeholder: String {
         switch self {
-        case .currentFolder: return "Filter folder..."
-        case .subfolders: return "Search subfolders..."
-        case .spotlight: return "Spotlight search..."
+        case .currentFolder: return "Fuzzy filter folder..."
+        case .subfolders: return "Fast subfolder search..."
+        case .spotlightLocal: return "Spotlight in folder..."
+        case .spotlightGlobal: return "Search entire Mac..."
         }
     }
 }

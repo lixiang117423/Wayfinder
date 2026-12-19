@@ -199,4 +199,43 @@ final class WayfinderCoreTests: XCTestCase {
         XCTAssertEqual(sums.md5, "900150983cd24fb0d6963f7d28e17f72")
         XCTAssertEqual(sums.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     }
+
+    func testRaycastStyleFuzzyScoringAndFastSearch() async throws {
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-86_400 * 60)
+
+        let exact = FileItem(url: sandboxURL.appendingPathComponent("Wayfinder.app"), name: "Wayfinder.app", isDirectory: true, isPackage: true, modificationDate: oldDate)
+        let prefix = FileItem(url: sandboxURL.appendingPathComponent("WayfinderCore.swift"), name: "WayfinderCore.swift", isDirectory: false, modificationDate: now)
+        let fuzzy = FileItem(url: sandboxURL.appendingPathComponent("work_flow_notes.md"), name: "work_flow_notes.md", isDirectory: false, modificationDate: oldDate)
+        let unrelated = FileItem(url: sandboxURL.appendingPathComponent("readme.txt"), name: "readme.txt", isDirectory: false, modificationDate: now)
+
+        // 缩写模糊匹配 "wf" 应命中 Wayfinder 与 work_flow，且不命中 readme
+        let rankedWF = FuzzySearchScorer.rank(items: [unrelated, fuzzy, prefix, exact], query: "wf", now: now)
+        XCTAssertEqual(rankedWF.count, 3)
+        XCTAssertFalse(rankedWF.contains(where: { $0.name == "readme.txt" }))
+
+        // 精确主文件名优先于前缀匹配
+        let rankedExact = FuzzySearchScorer.rank(items: [prefix, exact], query: "wayfinder", now: now)
+        XCTAssertEqual(rankedExact.first?.name, "Wayfinder.app")
+
+        // 多词空格匹配与 fd 极速子目录搜索
+        let nested = sandboxURL.appendingPathComponent("soybean/rnaseq", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let targetFile = nested.appendingPathComponent("soy_rna_counts.tsv")
+        try Data("gene\tcount\n".utf8).write(to: targetFile)
+
+        let fastHits = await SearchEngine.fastSubfolderSearch(
+            in: sandboxURL,
+            query: "soy counts",
+            showHidden: false,
+            service: service
+        )
+        XCTAssertEqual(fastHits.first?.name, "soy_rna_counts.tsv")
+
+        // Raycast 官方 Deeplink 构造校验
+        let deeplink = SearchEngine.raycastFileSearchURL(query: "soy rna")
+        XCTAssertEqual(deeplink?.scheme, "raycast")
+        XCTAssertTrue(deeplink?.absoluteString.contains("file-search/search-files") == true)
+        XCTAssertTrue(deeplink?.absoluteString.contains("fallbackText=") == true)
+    }
 }

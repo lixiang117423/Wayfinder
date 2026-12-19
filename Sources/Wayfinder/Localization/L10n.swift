@@ -30,25 +30,28 @@ public enum L10n {
 
     public static func searchScopeTitle(_ scope: SearchScope, lang: AppLanguage) -> String {
         switch scope {
-        case .currentFolder: return text("当前筛选", "Filter", lang: lang)
-        case .subfolders: return text("递归搜索", "Subfolders", lang: lang)
-        case .spotlight: return text("聚焦搜索", "Spotlight", lang: lang)
+        case .currentFolder: return text("当前目录模糊筛选", "Fuzzy Filter Here", lang: lang)
+        case .subfolders: return text("子目录极速搜索 (fd)", "Subfolders (fd)", lang: lang)
+        case .spotlightLocal: return text("当前目录聚焦 (Spotlight)", "Spotlight Here", lang: lang)
+        case .spotlightGlobal: return text("全盘聚焦 (类 Raycast)", "Whole Mac (Raycast-like)", lang: lang)
         }
     }
 
     public static func searchScopeBadge(_ scope: SearchScope, lang: AppLanguage) -> String {
         switch scope {
-        case .currentFolder: return text("目录", "Dir", lang: lang)
-        case .subfolders: return text("子级", "Sub", lang: lang)
-        case .spotlight: return text("聚焦", "Spot", lang: lang)
+        case .currentFolder: return text("当前", "Dir", lang: lang)
+        case .subfolders: return text("子级", "fd", lang: lang)
+        case .spotlightLocal: return text("目录", "Spot", lang: lang)
+        case .spotlightGlobal: return text("全盘", "Mac", lang: lang)
         }
     }
 
     public static func searchPlaceholder(_ scope: SearchScope, lang: AppLanguage) -> String {
         switch scope {
-        case .currentFolder: return text("筛选当前目录...", "Filter folder...", lang: lang)
-        case .subfolders: return text("搜索所有子目录...", "Search subfolders...", lang: lang)
-        case .spotlight: return text("Spotlight 聚焦搜索...", "Spotlight search...", lang: lang)
+        case .currentFolder: return text("模糊筛选当前目录...", "Fuzzy filter folder...", lang: lang)
+        case .subfolders: return text("极速搜索子目录 (支持多词/缩写)...", "Fast subfolder search...", lang: lang)
+        case .spotlightLocal: return text("当前目录聚焦搜索...", "Spotlight in folder...", lang: lang)
+        case .spotlightGlobal: return text("全盘搜索整个 Mac (类 Raycast)...", "Search entire Mac...", lang: lang)
         }
     }
 

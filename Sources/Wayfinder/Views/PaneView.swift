@@ -340,7 +340,21 @@ private struct TabContentView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(store.t("切换搜索范围：当前目录 / 子目录递归 / Spotlight", "Search Scope: Current Folder / Subfolders / Spotlight"))
+                .help(store.t("切换搜索范围：当前模糊筛选 / fd 子目录极速 / 目录聚焦 / 全盘类 Raycast", "Search Scope: Fuzzy Here / Subfolders (fd) / Spotlight Here / Whole Mac"))
+
+                if store.isRaycastInstalled {
+                    Button {
+                        store.searchInRaycast(query: tab.filterQuery)
+                    } label: {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Color(nsColor: .systemRed).opacity(0.85))
+                            .frame(width: 18, height: 18)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.t("一键转交 Raycast 文件搜索 (Cmd+Shift+F)", "Search in Raycast File Search (Cmd+Shift+F)"))
+                }
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 4)
@@ -448,14 +462,20 @@ private struct TabContentView: View {
             }
             if !tab.filterQuery.isEmpty && tab.searchScope == .currentFolder {
                 HStack(spacing: 12) {
-                    Button(store.t("在子目录中搜索", "Search in Subfolders")) {
+                    Button(store.t("搜子目录 (fd)", "Search Subfolders (fd)")) {
                         tab.searchScope = .subfolders
                     }
                     .buttonStyle(.link)
-                    Button(store.t("用 Spotlight 搜索", "Search with Spotlight")) {
-                        tab.searchScope = .spotlight
+                    Button(store.t("全盘聚焦搜索", "Search Whole Mac")) {
+                        tab.searchScope = .spotlightGlobal
                     }
                     .buttonStyle(.link)
+                    if store.isRaycastInstalled {
+                        Button(store.t("在 Raycast 中搜索", "Search in Raycast")) {
+                            store.searchInRaycast(query: tab.filterQuery)
+                        }
+                        .buttonStyle(.link)
+                    }
                 }
                 .font(.system(size: 12))
             }
@@ -772,6 +792,11 @@ private struct TabContentView: View {
 
         Button(store.t("打开 (Cmd+O)", "Open (Cmd+O)")) {
             store.openItem(item, in: pane)
+        }
+        if item.relativeSubpath != nil {
+            Button(store.t("定位所在文件夹", "Jump to Containing Folder")) {
+                store.jumpToContainingFolder(of: item, in: pane)
+            }
         }
         if item.isBrowsableFolder {
             let expanded = tab.expandedFolderURLs.contains(item.url.standardizedFileURL)

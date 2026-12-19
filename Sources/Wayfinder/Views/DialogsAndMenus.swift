@@ -871,6 +871,18 @@ public struct WayfinderMenuCommands: Commands {
             Button(store.t("搜索 / 筛选", "Search / Filter")) { store.focusSearchBarTrigger = UUID() }
                 .keyboardShortcut("f", modifiers: .command)
 
+            Button(store.t("全盘聚焦搜索 (类 Raycast)", "Whole-Mac Search (Raycast-like)")) {
+                store.focusGlobalSpotlightSearch()
+            }
+            .keyboardShortcut("f", modifiers: [.command, .option])
+
+            if store.isRaycastInstalled {
+                Button(store.t("在 Raycast 文件搜索中打开", "Search in Raycast")) {
+                    store.searchInRaycast()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .shift])
+            }
+
             Divider()
 
             Button(store.t("个人主目录", "Home")) { store.navigateActiveTab(to: FileManager.default.homeDirectoryForCurrentUser) }

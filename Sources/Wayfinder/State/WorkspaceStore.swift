@@ -249,16 +249,21 @@ public final class TabState: ObservableObject, Identifiable {
     public var canGoForward: Bool { historyIndex < history.count - 1 }
     public var canGoUp: Bool { currentURL.path != "/" }
 
-    /// 当前实际展示的有序条目
+    /// 当前实际展示的有序条目（搜索状态下保留类 Raycast 相关性与最近修改排序）
     public var displayedItems: [FileItem] {
         let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var base: [FileItem]
+        let isSearchRankingMode: Bool
+
         if searchScope != .currentFolder && !query.isEmpty {
             base = searchResults ?? []
+            isSearchRankingMode = true
         } else if !query.isEmpty {
-            base = items.filter { $0.name.localizedCaseInsensitiveContains(query) }
+            base = FuzzySearchScorer.rank(items: items, query: query)
+            isSearchRankingMode = true
         } else {
             base = items
+            isSearchRankingMode = false
         }
 
         if quickFilter != .all {
@@ -271,6 +276,9 @@ public final class TabState: ObservableObject, Identifiable {
             }
         }
 
+        if isSearchRankingMode {
+            return base
+        }
         return service.sortItems(base, by: sortConfig, folderSizes: folderSizes)
     }
 
@@ -641,7 +649,7 @@ public final class TabState: ObservableObject, Identifiable {
         }
     }
 
-    /// 触发当前目录过滤 / 子目录递归搜索 / Spotlight 极速搜索
+    /// 触发当前目录模糊筛选 / fd 子目录极速搜索 / 目录或全盘类 Raycast 聚焦搜索
     public func triggerSearchIfNeeded() {
         searchTask?.cancel()
         let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -657,16 +665,31 @@ public final class TabState: ObservableObject, Identifiable {
         isSearching = true
 
         searchTask = Task {
-            try? await Task.sleep(nanoseconds: 160_000_000)
+            try? await Task.sleep(nanoseconds: 140_000_000)
             guard !Task.isCancelled else { return }
             let hits: [FileItem]
             switch scope {
             case .currentFolder:
                 hits = []
             case .subfolders:
-                hits = await service.searchRecursively(in: targetURL, query: query, showHidden: hidden)
-            case .spotlight:
-                hits = await SystemIntegrationService.spotlightSearch(in: targetURL, query: query, service: service)
+                hits = await SearchEngine.fastSubfolderSearch(
+                    in: targetURL,
+                    query: query,
+                    showHidden: hidden,
+                    service: service
+                )
+            case .spotlightLocal:
+                hits = await SearchEngine.spotlightSearch(
+                    in: targetURL,
+                    query: query,
+                    service: service
+                )
+            case .spotlightGlobal:
+                hits = await SearchEngine.spotlightSearch(
+                    in: nil,
+                    query: query,
+                    service: service
+                )
             }
             guard !Task.isCancelled else { return }
             searchResults = hits
@@ -837,6 +860,7 @@ public final class WorkspaceStore: ObservableObject {
     @Published public var focusSearchBarTrigger: UUID? = nil
     @Published public var treeRefreshToken: UUID = UUID()
     @Published public var hasFullDiskAccess: Bool = false
+    public let isRaycastInstalled: Bool = SearchEngine.isRaycastInstalled()
     /// 内部跨窗格多选拖拽暂存列表
     public var activeDragURLs: [URL] = []
 
@@ -1316,6 +1340,29 @@ public final class WorkspaceStore: ObservableObject {
         if !AppActions.shareViaAirDrop(urls) {
             showToast(t("当前无法对所选内容发起隔空投送", "AirDrop is unavailable for the selected items"), isError: true)
         }
+    }
+
+    /// 切换当前窗格为全盘类 Raycast 聚焦搜索并聚焦搜索框
+    public func focusGlobalSpotlightSearch() {
+        activeTab.searchScope = .spotlightGlobal
+        focusSearchBarTrigger = UUID()
+    }
+
+    /// 一键将当前搜索词转交给 Raycast 文件搜索窗口
+    public func searchInRaycast(query: String? = nil) {
+        let effectiveQuery = query ?? activeTab.filterQuery
+        if !AppActions.searchInRaycast(query: effectiveQuery) {
+            showToast(t("未能拉起 Raycast，请确认已安装 Raycast", "Unable to launch Raycast"), isError: true)
+        }
+    }
+
+    /// 从搜索结果直接定位到文件所在的父目录并自动选中该文件
+    public func jumpToContainingFolder(of item: FileItem, in pane: PaneState? = nil) {
+        let targetPane = pane ?? activePane
+        activatePane(targetPane.side)
+        let parent = item.url.deletingLastPathComponent().standardizedFileURL
+        targetPane.activeTab.navigate(to: parent)
+        targetPane.activeTab.select(urls: [item.url])
     }
 
     /// 带冲突交互弹窗、任务进度与撤销记录的统一复制/移动管线
