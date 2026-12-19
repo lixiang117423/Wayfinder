@@ -157,9 +157,7 @@ struct MainWorkspaceView: View {
 
                 // 一键展开 / 收起全部子目录（树形 Tree 视图单向互斥切换）
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        store.toggleExpandAllTreeInActiveTab()
-                    }
+                    store.toggleExpandAllTreeInActiveTab()
                 } label: {
                     let isExpanded = store.activeTab.isExpandingTree || !store.activeTab.expandedFolderURLs.isEmpty
                     Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "list.bullet.indent")

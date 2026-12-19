@@ -21,7 +21,7 @@ public final class IconCache {
         if item.isBrowsableFolder {
             key = "folder::\(Int(size))" as NSString
         } else if !item.isPackage && !item.fileExtension.isEmpty {
-            key = "ext::\(item.fileExtension)::\(Int(size))" as NSString
+            key = "ext::\(item.fileExtension.lowercased())::\(Int(size))" as NSString
         } else {
             key = "path::\(item.url.path)::\(Int(size))" as NSString
         }

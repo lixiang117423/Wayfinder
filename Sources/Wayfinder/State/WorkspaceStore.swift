@@ -209,7 +209,9 @@ public final class TabState: ObservableObject, Identifiable {
     @Published public private(set) var history: [URL]
     @Published public private(set) var historyIndex: Int
     @Published public var items: [FileItem] = []
-    @Published public var searchResults: [FileItem]? = nil
+    @Published public var searchResults: [FileItem]? = nil {
+        didSet { rebuildDerivedStateIfNeeded() }
+    }
     @Published public var selectedIDs: Set<FileID> = []
     @Published public var lastSelectedID: FileID? = nil
     @Published public var sortConfig: SortDescriptorConfig = SortDescriptorConfig()
@@ -218,17 +220,54 @@ public final class TabState: ObservableObject, Identifiable {
     @Published public var viewMode: FileViewMode = .list
     @Published public var showHiddenFiles: Bool = false
     @Published public var calculateFolderSizes: Bool = false
-    @Published public var filterQuery: String = ""
-    @Published public var searchScope: SearchScope = .currentFolder
-    @Published public var quickFilter: QuickFilterKind = .all
-    @Published public var activeTagFilter: String? = nil
+    @Published public var filterQuery: String = "" {
+        didSet {
+            if filterQuery != oldValue {
+                rebuildDerivedStateIfNeeded()
+            }
+        }
+    }
+    @Published public var searchScope: SearchScope = .currentFolder {
+        didSet {
+            if searchScope != oldValue {
+                rebuildDerivedStateIfNeeded()
+            }
+        }
+    }
+    @Published public var quickFilter: QuickFilterKind = .all {
+        didSet {
+            if quickFilter != oldValue {
+                rebuildDerivedStateIfNeeded()
+            }
+        }
+    }
+    @Published public var activeTagFilter: String? = nil {
+        didSet {
+            if activeTagFilter != oldValue {
+                rebuildDerivedStateIfNeeded()
+            }
+        }
+    }
     @Published public var isSearching: Bool = false
-    @Published public var folderSizes: [URL: FolderSizeResult] = [:]
+    @Published public var folderSizes: [URL: FolderSizeResult] = [:] {
+        didSet { rebuildDerivedStateIfNeeded() }
+    }
     @Published public var expandedFolderURLs: Set<URL> = []
     @Published public var expandedChildrenCache: [URL: [FileItem]] = [:]
     @Published public var isExpandingTree: Bool = false
+    @Published public var lockedDirectoryURL: URL? = nil
     @Published public var errorMessage: String? = nil
     @Published public var availableSpace: Int64? = nil
+
+    // 缓存的衍生列表与预格式化元数据：避免每次点击/渲染重复排序与创建 Formatter
+    public private(set) var displayedItems: [FileItem] = []
+    public private(set) var groupedSections: [FileGroupSection] = []
+    public private(set) var flattenedTreeRows: [FlattenedTreeRow] = []
+    public private(set) var visibleItems: [FileItem] = []
+    public private(set) var visibleItemByID: [FileID: FileItem] = [:]
+    public private(set) var hasExpandableFolders: Bool = false
+    public private(set) var formattedDateByID: [FileID: String] = [:]
+    public private(set) var formattedSizeByID: [FileID: String] = [:]
 
     private let service: FileSystemService
     private let sizeCalculator: FolderSizeCalculator
@@ -236,23 +275,50 @@ public final class TabState: ObservableObject, Identifiable {
     private var sizeCalculationTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     private var expandAllTask: Task<Void, Never>?
+    private var reloadTask: Task<Void, Never>?
+    private var reloadGeneration: Int = 0
+    private var suppressDerivedRebuild = false
+
+    private static let cachedDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd HH:mm"
+        return df
+    }()
 
     /// 导航完成回调（供 WorkspaceStore 记录最近访问与读取目录视图记忆）
     public var onNavigate: ((URL) -> Void)?
     /// 视图设置变更回调（供持久化每目录独立视图记忆）
     public var onViewSettingChanged: ((URL, FolderViewSetting) -> Void)?
+    /// 当窗格处于目录锁定态但收到切换目录请求时回调（供 WorkspaceStore 自动路由到左侧窗格）
+    public var onLockedNavigationBlocked: ((URL) -> Void)?
+
+    public var isDirectoryLocked: Bool { lockedDirectoryURL != nil }
 
     public var title: String {
         let name = currentURL.lastPathComponent
         return name.isEmpty || name == "/" ? "Macintosh HD" : name
     }
 
-    public var canGoBack: Bool { historyIndex > 0 }
-    public var canGoForward: Bool { historyIndex < history.count - 1 }
-    public var canGoUp: Bool { currentURL.path != "/" }
+    public var canGoBack: Bool { !isDirectoryLocked && historyIndex > 0 }
+    public var canGoForward: Bool { !isDirectoryLocked && historyIndex < history.count - 1 }
+    public var canGoUp: Bool { !isDirectoryLocked && currentURL.path != "/" }
 
-    /// 当前实际展示的有序条目（搜索状态下保留类 Raycast 相关性与最近修改排序）
-    public var displayedItems: [FileItem] {
+    /// 按当前展示顺序返回已选条目（O(1) 单选直查，避免每次点击重排目录）
+    public var selectedItems: [FileItem] {
+        if selectedIDs.isEmpty { return [] }
+        if selectedIDs.count == 1, let onlyID = selectedIDs.first {
+            return visibleItemByID[onlyID].map { [$0] } ?? []
+        }
+        return visibleItems.filter { selectedIDs.contains($0.id) }
+    }
+
+    private func rebuildDerivedStateIfNeeded() {
+        guard !suppressDerivedRebuild else { return }
+        rebuildDerivedState()
+    }
+
+    /// 一次性重建排序列表、分组、树形展平行与日期/大小格式化缓存
+    private func rebuildDerivedState() {
         let query = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         var base: [FileItem]
         let isSearchRankingMode: Bool
@@ -278,62 +344,79 @@ public final class TabState: ObservableObject, Identifiable {
             }
         }
 
-        if isSearchRankingMode {
-            return base
-        }
-        return service.sortItems(base, by: sortConfig, folderSizes: folderSizes)
-    }
+        let sortedTop: [FileItem] = isSearchRankingMode
+            ? base
+            : service.sortItems(base, by: sortConfig, folderSizes: folderSizes)
+        displayedItems = sortedTop
+        hasExpandableFolders = items.contains(where: \.isBrowsableFolder)
 
-    /// 按当前分组配置生成的分组列表
-    public var groupedSections: [FileGroupSection] {
-        DirectoryOrganizer.group(displayedItems, by: groupKey, folderSizes: folderSizes)
-    }
-
-    /// 树形列表展平行（仅在非分组、非关键词过滤的列表视图启用层级展开）
-    public var flattenedTreeRows: [FlattenedTreeRow] {
-        let topItems = displayedItems
-        let queryEmpty = filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        guard viewMode == .list && groupKey == .none && queryEmpty else {
-            return topItems.map { FlattenedTreeRow(item: $0, depth: 0, isExpanded: false) }
+        if groupKey != .none {
+            groupedSections = DirectoryOrganizer.group(sortedTop, by: groupKey, folderSizes: folderSizes)
+        } else {
+            groupedSections = sortedTop.isEmpty
+                ? []
+                : [FileGroupSection(id: "all", title: "All Items", items: sortedTop)]
         }
 
-        var rows: [FlattenedTreeRow] = []
-        var visited: Set<URL> = [currentURL.standardizedFileURL]
+        let rows: [FlattenedTreeRow]
+        if viewMode == .list && groupKey == .none && query.isEmpty {
+            var built: [FlattenedTreeRow] = []
+            built.reserveCapacity(sortedTop.count + expandedFolderURLs.count * 4)
+            var visited: Set<URL> = [currentURL.standardizedFileURL]
 
-        func appendRows(_ list: [FileItem], depth: Int) {
-            for item in list {
-                let stdURL = item.url.standardizedFileURL
-                let expanded = item.isBrowsableFolder && expandedFolderURLs.contains(stdURL)
-                rows.append(FlattenedTreeRow(item: item, depth: depth, isExpanded: expanded))
-                if expanded && !visited.contains(stdURL) {
-                    visited.insert(stdURL)
-                    var rawChildren = expandedChildrenCache[stdURL] ?? []
-                    if quickFilter != .all {
-                        rawChildren = rawChildren.filter { DirectoryOrganizer.matchesQuickFilter($0, filter: quickFilter) }
-                    }
-                    if let tag = activeTagFilter {
-                        rawChildren = rawChildren.filter { child in
-                            child.tags.contains(where: { $0.name.caseInsensitiveCompare(tag) == .orderedSame })
+            func appendRows(_ list: [FileItem], depth: Int) {
+                for item in list {
+                    let stdURL = item.url.standardizedFileURL
+                    let expanded = item.isBrowsableFolder && expandedFolderURLs.contains(stdURL)
+                    built.append(FlattenedTreeRow(item: item, depth: depth, isExpanded: expanded))
+                    if expanded && !visited.contains(stdURL) {
+                        visited.insert(stdURL)
+                        var rawChildren = expandedChildrenCache[stdURL] ?? []
+                        if quickFilter != .all {
+                            rawChildren = rawChildren.filter { DirectoryOrganizer.matchesQuickFilter($0, filter: quickFilter) }
                         }
+                        if let tag = activeTagFilter {
+                            rawChildren = rawChildren.filter { child in
+                                child.tags.contains(where: { $0.name.caseInsensitiveCompare(tag) == .orderedSame })
+                            }
+                        }
+                        let sortedChildren = service.sortItems(rawChildren, by: sortConfig, folderSizes: folderSizes)
+                        appendRows(sortedChildren, depth: depth + 1)
                     }
-                    let sortedChildren = service.sortItems(rawChildren, by: sortConfig, folderSizes: folderSizes)
-                    appendRows(sortedChildren, depth: depth + 1)
                 }
             }
+
+            appendRows(sortedTop, depth: 0)
+            rows = built
+        } else {
+            rows = sortedTop.map { FlattenedTreeRow(item: $0, depth: 0, isExpanded: false) }
         }
 
-        appendRows(topItems, depth: 0)
-        return rows
-    }
+        flattenedTreeRows = rows
+        let visible = rows.map(\.item)
+        visibleItems = visible
 
-    /// 当前界面所有可见条目（含已展开树节点子项，供键盘导航、选择与 Quick Look 使用）
-    public var visibleItems: [FileItem] {
-        flattenedTreeRows.map(\.item)
-    }
-
-    /// 按当前展示顺序返回已选条目（包含展开子树中选中的项）
-    public var selectedItems: [FileItem] {
-        visibleItems.filter { selectedIDs.contains($0.id) }
+        var byID: [FileID: FileItem] = Dictionary(minimumCapacity: visible.count)
+        var dates: [FileID: String] = Dictionary(minimumCapacity: visible.count)
+        var sizes: [FileID: String] = Dictionary(minimumCapacity: visible.count)
+        for item in visible {
+            byID[item.id] = item
+            dates[item.id] = item.modificationDate.map { Self.cachedDateFormatter.string(from: $0) } ?? "--"
+            if item.isBrowsableFolder {
+                if let folderSize = folderSizes[item.url] {
+                    sizes[item.id] = ByteFormatters.format(folderSize.totalBytes)
+                } else {
+                    sizes[item.id] = "--"
+                }
+            } else if let bytes = item.fileSize {
+                sizes[item.id] = ByteFormatters.format(bytes)
+            } else {
+                sizes[item.id] = "--"
+            }
+        }
+        visibleItemByID = byID
+        formattedDateByID = dates
+        formattedSizeByID = sizes
     }
 
     public init(
@@ -355,16 +438,21 @@ public final class TabState: ObservableObject, Identifiable {
         sizeCalculationTask?.cancel()
         searchTask?.cancel()
         expandAllTask?.cancel()
+        reloadTask?.cancel()
         watcher.stop()
     }
 
-    /// 导航到指定目录
-    public func navigate(to url: URL, recordHistory: Bool = true) {
+    /// 导航到指定目录（支持后台异步加载目录内容，避免大目录阻塞主线程）
+    public func navigate(to url: URL, recordHistory: Bool = true, selectingItemURL: URL? = nil) {
         let standardized = url.standardizedFileURL
+        if let locked = lockedDirectoryURL, standardized != locked {
+            onLockedNavigationBlocked?(standardized)
+            return
+        }
         do {
             let validURL = try service.validateDirectory(standardized)
             if validURL == currentURL && errorMessage == nil {
-                reload()
+                reloadAsync(preservingSelection: true, selectingItemURL: selectingItemURL)
                 return
             }
             if recordHistory {
@@ -374,6 +462,7 @@ public final class TabState: ObservableObject, Identifiable {
                 history.append(validURL)
                 historyIndex = history.count - 1
             }
+            suppressDerivedRebuild = true
             currentURL = validURL
             selectedIDs.removeAll()
             lastSelectedID = nil
@@ -389,9 +478,11 @@ public final class TabState: ObservableObject, Identifiable {
             expandAllTask?.cancel()
             searchTask?.cancel()
             onNavigate?(validURL)
-            reload()
+            suppressDerivedRebuild = false
+            reloadAsync(preservingSelection: false, selectingItemURL: selectingItemURL)
             startWatching()
         } catch {
+            suppressDerivedRebuild = false
             errorMessage = error.localizedDescription
         }
     }
@@ -418,11 +509,25 @@ public final class TabState: ObservableObject, Identifiable {
         guard canGoUp else { return }
         let previous = currentURL
         let parent = currentURL.deletingLastPathComponent().standardizedFileURL
-        navigate(to: parent, recordHistory: true)
-        if let match = items.first(where: { $0.url == previous }) {
-            selectedIDs = [match.id]
-            lastSelectedID = match.id
+        navigate(to: parent, recordHistory: true, selectingItemURL: previous)
+    }
+
+    /// 将当前标签页锁定到指定目录（如右侧窗格固定展示下载目录）
+    public func lockToDirectory(_ url: URL) {
+        let target = url.standardizedFileURL
+        lockedDirectoryURL = target
+        history = [target]
+        historyIndex = 0
+        if currentURL != target {
+            navigate(to: target, recordHistory: false)
+        } else {
+            reloadAsync(preservingSelection: true)
         }
+    }
+
+    /// 解除目录锁定，恢复自由导航
+    public func unlockDirectory() {
+        lockedDirectoryURL = nil
     }
 
     /// 按 URL 列表更新选中状态（用于操作完成后自动定位新文件，支持展开子树内条目）
@@ -433,8 +538,68 @@ public final class TabState: ObservableObject, Identifiable {
         lastSelectedID = matching.first?.id
     }
 
-    /// 刷新当前目录内容及所有已展开子树（基于稳定 FileID 保留选中状态）
+    /// 后台异步刷新目录与已展开子树（主线程零阻塞）
+    public func reloadAsync(preservingSelection: Bool = true, selectingItemURL: URL? = nil) {
+        reloadTask?.cancel()
+        reloadGeneration += 1
+        let gen = reloadGeneration
+        let targetURL = currentURL.standardizedFileURL
+        let showHidden = showHiddenFiles
+        let sort = sortConfig
+        let sizes = folderSizes
+        let expandedSnapshot = expandedFolderURLs
+        let svc = service
+
+        reloadTask = Task.detached(priority: .userInitiated) {
+            do {
+                let loaded = try svc.listDirectory(
+                    at: targetURL,
+                    showHidden: showHidden,
+                    sort: sort,
+                    folderSizes: sizes
+                )
+                let avail = svc.availableDiskSpace(for: targetURL)
+                var refreshedCache: [URL: [FileItem]] = [:]
+                var stillExpanded: Set<URL> = []
+                for folderURL in expandedSnapshot {
+                    if Task.isCancelled { return }
+                    if let children = try? svc.listDirectory(
+                        at: folderURL,
+                        showHidden: showHidden,
+                        sort: sort,
+                        folderSizes: sizes
+                    ) {
+                        refreshedCache[folderURL] = children
+                        stillExpanded.insert(folderURL)
+                    }
+                }
+                if Task.isCancelled { return }
+                let finalCache = refreshedCache
+                let finalExpanded = stillExpanded
+                await MainActor.run { [weak self] in
+                    guard let self, self.reloadGeneration == gen, self.currentURL.standardizedFileURL == targetURL else { return }
+                    self.applyLoadedDirectory(
+                        loaded: loaded,
+                        availableSpace: avail,
+                        refreshedCache: finalCache,
+                        stillExpanded: finalExpanded,
+                        preservingSelection: preservingSelection,
+                        selectingItemURL: selectingItemURL
+                    )
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    guard let self, self.reloadGeneration == gen, self.currentURL.standardizedFileURL == targetURL else { return }
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    /// 同步刷新当前目录内容及所有已展开子树（用于立即生效的文件操作后）
     public func reload(preservingSelection: Bool = true) {
+        reloadTask?.cancel()
+        reloadGeneration += 1
         do {
             let loaded = try service.listDirectory(
                 at: currentURL,
@@ -442,11 +607,7 @@ public final class TabState: ObservableObject, Identifiable {
                 sort: sortConfig,
                 folderSizes: folderSizes
             )
-            items = loaded
-            errorMessage = nil
-            availableSpace = service.availableDiskSpace(for: currentURL)
-
-            // 同步刷新所有已展开子目录的缓存内容，确保拖放/重命名/新建后子树实时更新
+            let avail = service.availableDiskSpace(for: currentURL)
             var refreshedCache: [URL: [FileItem]] = [:]
             var stillExpanded: Set<URL> = []
             for folderURL in expandedFolderURLs {
@@ -460,25 +621,52 @@ public final class TabState: ObservableObject, Identifiable {
                     stillExpanded.insert(folderURL)
                 }
             }
-            expandedFolderURLs = stillExpanded
-            expandedChildrenCache = refreshedCache
-
-            if preservingSelection {
-                let validIDs = Set(visibleItems.map(\.id))
-                selectedIDs = selectedIDs.intersection(validIDs)
-                if let last = lastSelectedID, !validIDs.contains(last) {
-                    lastSelectedID = selectedIDs.first
-                }
-            } else {
-                selectedIDs.removeAll()
-                lastSelectedID = nil
-            }
-
-            if calculateFolderSizes {
-                scheduleFolderSizeCalculation()
-            }
+            applyLoadedDirectory(
+                loaded: loaded,
+                availableSpace: avail,
+                refreshedCache: refreshedCache,
+                stillExpanded: stillExpanded,
+                preservingSelection: preservingSelection,
+                selectingItemURL: nil
+            )
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func applyLoadedDirectory(
+        loaded: [FileItem],
+        availableSpace avail: Int64?,
+        refreshedCache: [URL: [FileItem]],
+        stillExpanded: Set<URL>,
+        preservingSelection: Bool,
+        selectingItemURL: URL?
+    ) {
+        suppressDerivedRebuild = true
+        items = loaded
+        errorMessage = nil
+        availableSpace = avail
+        expandedFolderURLs = stillExpanded
+        expandedChildrenCache = refreshedCache
+        suppressDerivedRebuild = false
+        rebuildDerivedState()
+
+        if let selectingItemURL,
+           let match = items.first(where: { $0.url == selectingItemURL.standardizedFileURL }) {
+            selectedIDs = [match.id]
+            lastSelectedID = match.id
+        } else if preservingSelection {
+            selectedIDs = selectedIDs.filter { visibleItemByID[$0] != nil }
+            if let last = lastSelectedID, visibleItemByID[last] == nil {
+                lastSelectedID = selectedIDs.first
+            }
+        } else {
+            selectedIDs.removeAll()
+            lastSelectedID = nil
+        }
+
+        if calculateFolderSizes {
+            scheduleFolderSizeCalculation()
         }
     }
 
@@ -519,6 +707,7 @@ public final class TabState: ObservableObject, Identifiable {
                 }
             }
         }
+        rebuildDerivedState()
     }
 
     public func collapseFolder(at url: URL) {
@@ -530,13 +719,8 @@ public final class TabState: ObservableObject, Identifiable {
         expandedChildrenCache = expandedChildrenCache.filter { key, _ in
             key != stdURL && !key.path.hasPrefix(prefix)
         }
-        let validIDs = Set(visibleItems.map(\.id))
-        selectedIDs = selectedIDs.intersection(validIDs)
-    }
-
-    /// 当前目录是否存在可展开的子文件夹
-    public var hasExpandableFolders: Bool {
-        items.contains(where: \.isBrowsableFolder)
+        rebuildDerivedState()
+        selectedIDs = selectedIDs.filter { visibleItemByID[$0] != nil }
     }
 
     /// 异步一键展开当前目录全部子文件夹（自动切换为树形列表模式并带安全上限）
@@ -575,6 +759,7 @@ public final class TabState: ObservableObject, Identifiable {
                 self.expandedChildrenCache = snapshot.childrenByFolder
                 self.expandedFolderURLs = snapshot.expandedFolderURLs
                 self.isExpandingTree = false
+                self.rebuildDerivedState()
                 onComplete?(snapshot)
             }
         }
@@ -585,8 +770,8 @@ public final class TabState: ObservableObject, Identifiable {
         isExpandingTree = false
         expandedFolderURLs.removeAll()
         expandedChildrenCache.removeAll()
-        let validIDs = Set(visibleItems.map(\.id))
-        selectedIDs = selectedIDs.intersection(validIDs)
+        rebuildDerivedState()
+        selectedIDs = selectedIDs.filter { visibleItemByID[$0] != nil }
     }
 
     /// 右方向键：展开折叠文件夹，或已展开时跳入第一个子项
@@ -629,7 +814,7 @@ public final class TabState: ObservableObject, Identifiable {
 
     public func toggleHiddenFiles() {
         showHiddenFiles.toggle()
-        reload()
+        reloadAsync(preservingSelection: true)
         if searchScope != .currentFolder && !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             triggerSearchIfNeeded()
         }
@@ -638,6 +823,7 @@ public final class TabState: ObservableObject, Identifiable {
     public func toggleFoldersFirst() {
         sortConfig.foldersFirst.toggle()
         items = service.sortItems(items, by: sortConfig, folderSizes: folderSizes)
+        rebuildDerivedState()
         emitViewSetting()
     }
 
@@ -649,17 +835,20 @@ public final class TabState: ObservableObject, Identifiable {
             sortConfig.ascending = (field == .name || field == .kind || field == .fileExtension)
         }
         items = service.sortItems(items, by: sortConfig, folderSizes: folderSizes)
+        rebuildDerivedState()
         emitViewSetting()
     }
 
     public func setGroupKey(_ key: GroupKey) {
         groupKey = key
         collapsedGroupIDs.removeAll()
+        rebuildDerivedState()
         emitViewSetting()
     }
 
     public func setViewMode(_ mode: FileViewMode) {
         viewMode = mode
+        rebuildDerivedState()
         emitViewSetting()
     }
 
@@ -667,6 +856,7 @@ public final class TabState: ObservableObject, Identifiable {
         sortConfig = setting.sortConfig
         groupKey = setting.groupKey
         viewMode = setting.viewMode
+        rebuildDerivedState()
     }
 
     private func emitViewSetting() {
@@ -778,7 +968,7 @@ public final class TabState: ObservableObject, Identifiable {
     private func startWatching() {
         watcher.watch(url: currentURL) { [weak self] in
             Task { @MainActor [weak self] in
-                self?.reload(preservingSelection: true)
+                self?.reloadAsync(preservingSelection: true)
             }
         }
     }
@@ -1023,13 +1213,19 @@ public final class WorkspaceStore: ObservableObject {
                 leftURLs = validLeft
                 leftIdx = saved.leftActiveIndex
             }
-            if !validRight.isEmpty {
+            if !validRight.isEmpty && !loadedPrefs.lockRightPaneToDownloads {
                 rightURLs = validRight
                 rightIdx = saved.rightActiveIndex
             }
             self.isDualPane = saved.isDualPane
             self.showSidebar = saved.showSidebar
             self.showInspector = saved.showInspector
+        }
+
+        if loadedPrefs.lockRightPaneToDownloads {
+            let lockedTarget = FileManager.default.fileExists(atPath: downloads.path) ? downloads : home
+            rightURLs = [lockedTarget]
+            rightIdx = 0
         }
 
         self.leftPane = PaneState(
@@ -1049,6 +1245,7 @@ public final class WorkspaceStore: ObservableObject {
 
         wirePaneCallbacks(leftPane)
         wirePaneCallbacks(rightPane)
+        applyRightPaneDownloadsLockState()
 
         paneCancellables.append(
             leftPane.objectWillChange.sink { [weak self] _ in
@@ -1099,12 +1296,62 @@ public final class WorkspaceStore: ObservableObject {
         tab.onViewSettingChanged = { [weak self] url, setting in
             self?.saveFolderViewSetting(setting, for: url)
         }
+        tab.onLockedNavigationBlocked = { [weak self] targetURL in
+            guard let self else { return }
+            self.leftPane.activeTab.navigate(to: targetURL)
+            self.activatePane(.left)
+        }
+    }
+
+    /// 用户下载目录（不存在时回退主目录）
+    public var downloadsDirectoryURL: URL {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let downloads = home.appendingPathComponent("Downloads")
+        if FileManager.default.fileExists(atPath: downloads.path) {
+            return downloads.standardizedFileURL
+        }
+        return home.standardizedFileURL
+    }
+
+    /// 右侧窗格是否已锁定为下载目录
+    public var isRightPaneLockedToDownloads: Bool {
+        preferences.lockRightPaneToDownloads
+    }
+
+    /// 按偏好同步右侧窗格的「下载目录锁定」状态
+    public func applyRightPaneDownloadsLockState() {
+        if preferences.lockRightPaneToDownloads {
+            let target = downloadsDirectoryURL
+            let active = rightPane.activeTab
+            if rightPane.tabs.count > 1 {
+                rightPane.tabs = [active]
+                rightPane.activeTabID = active.id
+            }
+            active.lockToDirectory(target)
+        } else {
+            for tab in rightPane.tabs {
+                tab.unlockDirectory()
+            }
+        }
+    }
+
+    /// 一键切换右侧窗格锁定/解锁「下载」目录
+    public func toggleRightPaneDownloadsLock() {
+        preferences.lockRightPaneToDownloads.toggle()
+        savePreferences()
+        if preferences.lockRightPaneToDownloads {
+            showToast(t("已锁定右侧窗格为「下载」目录", "Locked right pane to Downloads"))
+        } else {
+            showToast(t("已解锁右侧窗格，可自由切换目录", "Unlocked right pane for free navigation"))
+        }
+        saveSession()
     }
 
     public func savePreferences() {
         if let data = try? JSONEncoder().encode(preferences) {
             UserDefaults.standard.set(data, forKey: preferencesKey)
         }
+        applyRightPaneDownloadsLockState()
     }
 
     public func saveSession() {
@@ -1237,11 +1484,19 @@ public final class WorkspaceStore: ObservableObject {
     // MARK: - 导航、打开与键入定位
 
     public func navigateActiveTab(to url: URL) {
+        if activePaneSide == .right && isRightPaneLockedToDownloads {
+            leftPane.activeTab.navigate(to: url)
+            activatePane(.left)
+            return
+        }
         activeTab.navigate(to: url)
     }
 
     public func openInNewTab(_ url: URL, side: PaneSide? = nil) {
-        let targetSide = side ?? activePaneSide
+        var targetSide = side ?? activePaneSide
+        if targetSide == .right && isRightPaneLockedToDownloads {
+            targetSide = .left
+        }
         if targetSide == .right && !isDualPane {
             isDualPane = true
         }
@@ -1254,11 +1509,21 @@ public final class WorkspaceStore: ObservableObject {
         let targetPane = pane ?? activePane
         activatePane(targetPane.side)
         if item.isBrowsableFolder {
-            targetPane.activeTab.navigate(to: item.url)
+            if targetPane.side == .right && isRightPaneLockedToDownloads {
+                leftPane.activeTab.navigate(to: item.url)
+                activatePane(.left)
+            } else {
+                targetPane.activeTab.navigate(to: item.url)
+            }
         } else if item.isSymbolicLink,
                   let resolved = try? URL(resolvingAliasFileAt: item.url),
                   (try? service.validateDirectory(resolved)) != nil {
-            targetPane.activeTab.navigate(to: resolved)
+            if targetPane.side == .right && isRightPaneLockedToDownloads {
+                leftPane.activeTab.navigate(to: resolved)
+                activatePane(.left)
+            } else {
+                targetPane.activeTab.navigate(to: resolved)
+            }
         } else if preferences.extractArchivesOnDoubleClick && SystemIntegrationService.isSupportedArchive(item.url) {
             extractArchive(item)
         } else {
@@ -1269,19 +1534,22 @@ public final class WorkspaceStore: ObservableObject {
     /// 响应系统或其他应用发来的打开目录/定位文件请求（支持作为默认 NSFileViewer 接管）
     public func handleExternalOpen(urls: [URL]) {
         guard !urls.isEmpty else { return }
+        let targetSide: PaneSide = (activePaneSide == .right && isRightPaneLockedToDownloads) ? .left : activePaneSide
         for url in urls.map(\.standardizedFileURL) {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             if isDir.boolValue {
-                if activeTab.currentURL != url {
-                    openInNewTab(url, side: activePaneSide)
+                let targetTab = (targetSide == .left ? leftPane : rightPane).activeTab
+                if targetTab.currentURL != url {
+                    openInNewTab(url, side: targetSide)
                 }
             } else {
                 let parent = url.deletingLastPathComponent()
-                if activeTab.currentURL != parent {
-                    openInNewTab(parent, side: activePaneSide)
+                let targetTab = (targetSide == .left ? leftPane : rightPane).activeTab
+                if targetTab.currentURL != parent {
+                    openInNewTab(parent, side: targetSide)
                 }
-                activeTab.select(urls: [url])
+                (targetSide == .left ? leftPane : rightPane).activeTab.select(urls: [url])
             }
         }
         NSApp.activate(ignoringOtherApps: true)

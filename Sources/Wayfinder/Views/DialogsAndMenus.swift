@@ -629,6 +629,7 @@ public struct SettingsView: View {
             }
 
             Section(store.t("显示与会话", "Display & Session")) {
+                Toggle(store.t("右侧窗格锁定显示「下载」目录（左侧自由切换）", "Lock right pane to Downloads folder (left pane browses freely)"), isOn: $store.preferences.lockRightPaneToDownloads)
                 Toggle(store.t("显示所有文件扩展名", "Show all filename extensions"), isOn: $store.preferences.showFileExtensions)
                 Toggle(store.t("启动时自动恢复上次标签与布局", "Restore tabs and layout on launch"), isOn: $store.preferences.rememberSessionOnRestart)
                 Toggle(store.t("默认保持文件夹置顶", "Keep folders on top by default"), isOn: $store.preferences.defaultFoldersFirst)
@@ -718,7 +719,14 @@ public struct WayfinderMenuCommands: Commands {
 
     public var body: some Commands {
         CommandGroup(after: .newItem) {
-            Button(store.t("新建标签页", "New Tab")) { store.activePane.addTab() }
+            Button(store.t("新建标签页", "New Tab")) {
+                if store.activePaneSide == .right && store.isRightPaneLockedToDownloads {
+                    store.activatePane(.left)
+                    store.leftPane.addTab()
+                } else {
+                    store.activePane.addTab()
+                }
+            }
                 .keyboardShortcut("t", modifiers: .command)
 
             Button(store.t("恢复已关闭标签页", "Reopen Closed Tab")) { store.reopenClosedTab() }
@@ -797,6 +805,10 @@ public struct WayfinderMenuCommands: Commands {
                 store.toggleDualPane()
             }
             .keyboardShortcut("\\", modifiers: .command)
+
+            Button(store.isRightPaneLockedToDownloads ? store.t("解锁右侧「下载」目录", "Unlock Right Downloads Pane") : store.t("锁定右侧为「下载」目录", "Lock Right Pane to Downloads")) {
+                store.toggleRightPaneDownloadsLock()
+            }
 
             Button(store.showSidebar ? store.t("隐藏侧边栏", "Hide Sidebar") : store.t("显示侧边栏", "Show Sidebar")) {
                 store.showSidebar.toggle()

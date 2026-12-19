@@ -1,5 +1,6 @@
 // Wayfinder 核心数据模型：基于 dev+inode 的稳定 FileID、标签、分组、冲突策略、撤销动作与偏好配置
 
+import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
 
@@ -563,6 +564,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var preferredTerminalApp: String = "Terminal"
     public var preferredEditorApp: String = "Visual Studio Code"
     public var defaultFoldersFirst: Bool = true
+    public var lockRightPaneToDownloads: Bool = true
     public var showSidebarRecentFolders: Bool = false
     public var showSidebarLocations: Bool = false
     public var showSidebarTags: Bool = false
@@ -582,6 +584,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.preferredTerminalApp = try c.decodeIfPresent(String.self, forKey: .preferredTerminalApp) ?? "Terminal"
         self.preferredEditorApp = try c.decodeIfPresent(String.self, forKey: .preferredEditorApp) ?? "Visual Studio Code"
         self.defaultFoldersFirst = try c.decodeIfPresent(Bool.self, forKey: .defaultFoldersFirst) ?? true
+        self.lockRightPaneToDownloads = try c.decodeIfPresent(Bool.self, forKey: .lockRightPaneToDownloads) ?? true
         self.showSidebarRecentFolders = try c.decodeIfPresent(Bool.self, forKey: .showSidebarRecentFolders) ?? false
         self.showSidebarLocations = try c.decodeIfPresent(Bool.self, forKey: .showSidebarLocations) ?? false
         self.showSidebarTags = try c.decodeIfPresent(Bool.self, forKey: .showSidebarTags) ?? false
@@ -642,5 +645,32 @@ public enum WayfinderError: LocalizedError, Sendable {
 public enum ByteFormatters {
     public static func format(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+/// 鼠标拖动框选（Marquee）几何与选择集计算工具
+public enum MarqueeSelectionMath {
+    public static func normalizedRect(from start: CGPoint, to end: CGPoint) -> CGRect {
+        CGRect(
+            x: min(start.x, end.x),
+            y: min(start.y, end.y),
+            width: abs(end.x - start.x),
+            height: abs(end.y - start.y)
+        )
+    }
+
+    public static func computeSelection(
+        hitIDs: Set<FileID>,
+        baseSelection: Set<FileID>,
+        isCommand: Bool,
+        isShift: Bool
+    ) -> Set<FileID> {
+        if isCommand {
+            return baseSelection.symmetricDifference(hitIDs)
+        }
+        if isShift {
+            return baseSelection.union(hitIDs)
+        }
+        return hitIDs
     }
 }

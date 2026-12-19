@@ -5,6 +5,66 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WayfinderCore
 
+/// 轻量非响应式条目几何注册表：记录可见行/网格图标在滚动坐标系中的位置，用于 120fps 框选命中检测且不触发 SwiftUI 重绘
+@MainActor
+private final class ItemFrameRegistry {
+    var frames: [FileID: CGRect] = [:]
+
+    func update(id: FileID, frame: CGRect) {
+        if frames[id] != frame {
+            frames[id] = frame
+        }
+    }
+
+    func remove(id: FileID) {
+        frames.removeValue(forKey: id)
+    }
+
+    func clear() {
+        frames.removeAll(keepingCapacity: true)
+    }
+}
+
+/// 零重绘记录单行/图标在滚动内容坐标系中的 frame
+private struct TrackItemFrameModifier: ViewModifier {
+    let id: FileID
+    let coordinateSpace: String
+    let registry: ItemFrameRegistry
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear {
+                            registry.update(id: id, frame: geo.frame(in: .named(coordinateSpace)))
+                        }
+                        .onChange(of: geo.frame(in: .named(coordinateSpace))) { _, newFrame in
+                            registry.update(id: id, frame: newFrame)
+                        }
+                }
+            )
+            .onDisappear {
+                registry.remove(id: id)
+            }
+    }
+}
+
+/// 按条件挂载 .draggable：未选中行仅图标与文件名触发文件拖拽，右侧空白/日期/大小列留给鼠标框选多选；已选中行整行均可拖拽
+private struct ConditionalDraggableModifier: ViewModifier {
+    let enabled: Bool
+    let payload: () -> URL
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.draggable(payload())
+        } else {
+            content
+        }
+    }
+}
+
 /// 仅对文件夹挂载拖放目标（普通文件行不拦截拖放，使跨窗格拖放可落在对侧窗格任意位置）
 private struct ConditionalFolderDropModifier: ViewModifier {
     let isFolder: Bool
@@ -98,20 +158,57 @@ public struct PaneView: View {
             )
             .layoutPriority(0)
 
-            Button {
-                store.activatePane(pane.side)
-                pane.addTab()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .chromeHoverCircle(size: 24)
+            if pane.side == .right {
+                Button {
+                    store.toggleRightPaneDownloadsLock()
+                } label: {
+                    if store.isRightPaneLockedToDownloads {
+                        HStack(spacing: 4) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(store.t("已锁定下载", "Downloads Locked"))
+                                .font(.system(size: 10.5, weight: .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        Image(systemName: "lock.open")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .chromeHoverCircle(size: 24)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help(
+                    store.isRightPaneLockedToDownloads
+                        ? store.t("右侧窗格已锁定为「下载」目录（点击解锁自由切换）", "Right pane locked to Downloads (click to unlock)")
+                        : store.t("锁定右侧窗格固定展示「下载」目录", "Lock right pane to Downloads folder")
+                )
+                .padding(.trailing, store.isRightPaneLockedToDownloads ? 8 : 2)
+                .padding(.bottom, 4)
+                .layoutPriority(2)
             }
-            .buttonStyle(.plain)
-            .help(store.t("新建标签页 (Cmd+T)", "New Tab (Cmd+T)"))
-            .padding(.trailing, 6)
-            .padding(.bottom, 4)
-            .layoutPriority(2)
+
+            if !(pane.side == .right && store.isRightPaneLockedToDownloads) {
+                Button {
+                    store.activatePane(pane.side)
+                    pane.addTab()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 24)
+                }
+                .buttonStyle(.plain)
+                .help(store.t("新建标签页 (Cmd+T)", "New Tab (Cmd+T)"))
+                .padding(.trailing, 6)
+                .padding(.bottom, 4)
+                .layoutPriority(2)
+            }
         }
         .background(stripFill)
         .overlay(alignment: .bottom) {
@@ -257,17 +354,78 @@ private struct TabContentView: View {
 
     @FocusState private var isSearchFocused: Bool
     @State private var isDropTargeted = false
+    @State private var frameRegistry = ItemFrameRegistry()
+    @State private var marqueeOrigin: CGPoint? = nil
+    @State private var marqueeCurrent: CGPoint? = nil
+    @State private var marqueeBaseSelection: Set<FileID> = []
+    @State private var lastTapItemID: FileID? = nil
+    @State private var lastTapTime: CFTimeInterval = 0
+    @State private var lastEmptyTapTime: CFTimeInterval = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var glassActive: Bool {
         store.isLiquidGlassEnabled && !reduceTransparency
     }
 
-    private static let dateFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "yyyy-MM-dd HH:mm"
-        return df
-    }()
+    private var marqueeSpaceName: String {
+        "wayfinder-marquee-\(pane.side.rawValue)-\(tab.id.uuidString)"
+    }
+
+    private var activeMarqueeRect: CGRect? {
+        guard let origin = marqueeOrigin, let current = marqueeCurrent else { return nil }
+        return MarqueeSelectionMath.normalizedRect(from: origin, to: current)
+    }
+
+    private var marqueeDragGesture: some Gesture {
+        DragGesture(minimumDistance: 4, coordinateSpace: .named(marqueeSpaceName))
+            .onChanged { value in
+                if marqueeOrigin == nil {
+                    QuickLookCoordinator.shared.claimFocus()
+                    store.activatePane(pane.side)
+                    marqueeOrigin = value.startLocation
+                    marqueeBaseSelection = tab.selectedIDs
+                }
+                marqueeCurrent = value.location
+                guard let origin = marqueeOrigin else { return }
+                let rect = MarqueeSelectionMath.normalizedRect(from: origin, to: value.location)
+                var hitIDs = Set<FileID>()
+                for (id, frame) in frameRegistry.frames where frame.intersects(rect) {
+                    hitIDs.insert(id)
+                }
+                let mods = NSEvent.modifierFlags
+                let nextSelection = MarqueeSelectionMath.computeSelection(
+                    hitIDs: hitIDs,
+                    baseSelection: marqueeBaseSelection,
+                    isCommand: mods.contains(.command),
+                    isShift: mods.contains(.shift)
+                )
+                if nextSelection != tab.selectedIDs {
+                    tab.selectedIDs = nextSelection
+                    tab.lastSelectedID = hitIDs.first ?? nextSelection.first
+                }
+            }
+            .onEnded { _ in
+                marqueeOrigin = nil
+                marqueeCurrent = nil
+                marqueeBaseSelection.removeAll()
+                QuickLookCoordinator.shared.refreshIfVisible()
+            }
+    }
+
+    @ViewBuilder
+    private var marqueeOverlay: some View {
+        if let rect = activeMarqueeRect, rect.width > 1 || rect.height > 1 {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(Color.accentColor.opacity(0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .stroke(Color.accentColor.opacity(0.78), lineWidth: 1)
+                )
+                .frame(width: rect.width, height: rect.height)
+                .position(x: rect.midX, y: rect.midY)
+                .allowsHitTesting(false)
+        }
+    }
 
     private var showFilterChipBar: Bool {
         isSearchFocused || !tab.filterQuery.isEmpty || tab.quickFilter != .all || tab.activeTagFilter != nil
@@ -347,6 +505,16 @@ private struct TabContentView: View {
         }
         .onChange(of: tab.searchScope) { _, _ in
             tab.triggerSearchIfNeeded()
+        }
+        .onChange(of: tab.currentURL) { _, _ in
+            frameRegistry.clear()
+            marqueeOrigin = nil
+            marqueeCurrent = nil
+        }
+        .onChange(of: tab.viewMode) { _, _ in
+            frameRegistry.clear()
+            marqueeOrigin = nil
+            marqueeCurrent = nil
         }
     }
 
@@ -586,30 +754,51 @@ private struct TabContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { handleEmptyAreaDoubleClick() }
-        .onTapGesture { handleEmptyAreaSingleClick() }
+        .onTapGesture { handleEmptyAreaTap() }
         .contextMenu { backgroundContextMenu }
     }
 
     private var emptySpaceClickLayer: some View {
         Color.clear
             .contentShape(Rectangle())
-            .onTapGesture(count: 2) { handleEmptyAreaDoubleClick() }
-            .onTapGesture { handleEmptyAreaSingleClick() }
+            .onTapGesture { handleEmptyAreaTap() }
     }
 
-    private func handleEmptyAreaSingleClick() {
+    private func handleEmptyAreaTap() {
+        let now = CACurrentMediaTime()
+        let isDouble = (now - lastEmptyTapTime) <= NSEvent.doubleClickInterval
         QuickLookCoordinator.shared.claimFocus()
         store.activatePane(pane.side)
-        tab.selectedIDs.removeAll()
-        tab.lastSelectedID = nil
+        if isDouble {
+            lastEmptyTapTime = 0
+            if store.preferences.doubleClickEmptyGoesUp && tab.canGoUp {
+                tab.goUp()
+            }
+        } else {
+            lastEmptyTapTime = now
+            if !tab.selectedIDs.isEmpty {
+                tab.selectedIDs.removeAll()
+                tab.lastSelectedID = nil
+            }
+        }
     }
 
-    private func handleEmptyAreaDoubleClick() {
-        QuickLookCoordinator.shared.claimFocus()
-        store.activatePane(pane.side)
-        if store.preferences.doubleClickEmptyGoesUp && tab.canGoUp {
-            tab.goUp()
+    private func handleItemTap(item: FileItem, items: [FileItem]) {
+        let now = CACurrentMediaTime()
+        let modifiers = NSEvent.modifierFlags
+        let isPlainClick = !modifiers.contains(.command) && !modifiers.contains(.shift)
+        let isDoubleClick = isPlainClick
+            && lastTapItemID == item.id
+            && (now - lastTapTime) <= NSEvent.doubleClickInterval
+
+        if isDoubleClick {
+            lastTapItemID = nil
+            lastTapTime = 0
+            store.openItem(item, in: pane)
+        } else {
+            lastTapItemID = isPlainClick ? item.id : nil
+            lastTapTime = isPlainClick ? now : 0
+            handleSelection(item: item, items: items, modifiers: modifiers)
         }
     }
 
@@ -618,7 +807,8 @@ private struct TabContentView: View {
         let isGrouped = (tab.groupKey != .none)
         let treeRows = tab.flattenedTreeRows
         let isTreeMode = !isGrouped && tab.filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let selectionOrderItems = isTreeMode ? treeRows.map(\.item) : items
+        let selectionOrderItems = isTreeMode ? tab.visibleItems : items
+        let coordSpace = marqueeSpaceName
 
         return VStack(spacing: 0) {
             listHeader
@@ -644,20 +834,15 @@ private struct TabContentView: View {
                                             isSelected: tab.selectedIDs.contains(item.id),
                                             isCut: store.isItemCut(item.url),
                                             isActivePane: isActive,
-                                            folderSize: tab.folderSizes[item.url],
-                                            formattedDate: item.modificationDate.map { Self.dateFormatter.string(from: $0) } ?? "--",
-                                            onSelect: { modifiers in
-                                                handleSelection(item: item, items: selectionOrderItems, modifiers: modifiers)
-                                            },
-                                            onDoubleClick: {
-                                                store.openItem(item, in: pane)
+                                            formattedDate: tab.formattedDateByID[item.id] ?? "--",
+                                            formattedSize: tab.formattedSizeByID[item.id] ?? "--",
+                                            onTap: {
+                                                handleItemTap(item: item, items: selectionOrderItems)
                                             },
                                             onToggleExpand: { recursive in
                                                 QuickLookCoordinator.shared.claimFocus()
                                                 store.activatePane(pane.side)
-                                                withAnimation(.easeInOut(duration: 0.14)) {
-                                                    tab.toggleFolderExpansion(item, recursive: recursive)
-                                                }
+                                                tab.toggleFolderExpansion(item, recursive: recursive)
                                             },
                                             onBeginDrag: {
                                                 _ = store.beginInternalDrag(for: item, in: tab)
@@ -668,6 +853,7 @@ private struct TabContentView: View {
                                                 store.handleDroppedURLs(urls, into: item.url, copy: isOption)
                                             }
                                         )
+                                        .modifier(TrackItemFrameModifier(id: item.id, coordinateSpace: coordSpace, registry: frameRegistry))
                                         .id(item.id)
                                         .contextMenu {
                                             itemContextMenu(for: item)
@@ -691,13 +877,10 @@ private struct TabContentView: View {
                                                     isSelected: tab.selectedIDs.contains(item.id),
                                                     isCut: store.isItemCut(item.url),
                                                     isActivePane: isActive,
-                                                    folderSize: tab.folderSizes[item.url],
-                                                    formattedDate: item.modificationDate.map { Self.dateFormatter.string(from: $0) } ?? "--",
-                                                    onSelect: { modifiers in
-                                                        handleSelection(item: item, items: selectionOrderItems, modifiers: modifiers)
-                                                    },
-                                                    onDoubleClick: {
-                                                        store.openItem(item, in: pane)
+                                                    formattedDate: tab.formattedDateByID[item.id] ?? "--",
+                                                    formattedSize: tab.formattedSizeByID[item.id] ?? "--",
+                                                    onTap: {
+                                                        handleItemTap(item: item, items: selectionOrderItems)
                                                     },
                                                     onToggleExpand: { _ in },
                                                     onBeginDrag: {
@@ -709,6 +892,7 @@ private struct TabContentView: View {
                                                         store.handleDroppedURLs(urls, into: item.url, copy: isOption)
                                                     }
                                                 )
+                                                .modifier(TrackItemFrameModifier(id: item.id, coordinateSpace: coordSpace, registry: frameRegistry))
                                                 .id(item.id)
                                                 .contextMenu {
                                                     itemContextMenu(for: item)
@@ -722,11 +906,15 @@ private struct TabContentView: View {
                                     .frame(maxWidth: .infinity, minHeight: 64)
                             }
                             .padding(.vertical, 2)
+
+                            marqueeOverlay
                         }
+                        .coordinateSpace(name: coordSpace)
+                        .gesture(marqueeDragGesture)
                     }
                     .liquidGlassScrollEdge(enabled: store.isLiquidGlassEnabled)
                     .onChange(of: tab.lastSelectedID) { _, newValue in
-                        if let newValue {
+                        if marqueeOrigin == nil, let newValue {
                             proxy.scrollTo(newValue, anchor: nil)
                         }
                     }
@@ -806,9 +994,7 @@ private struct TabContentView: View {
                     Button {
                         QuickLookCoordinator.shared.claimFocus()
                         store.activatePane(pane.side)
-                        withAnimation(.easeInOut(duration: 0.14)) {
-                            tab.collapseAllFolders()
-                        }
+                        tab.collapseAllFolders()
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.down.right.and.arrow.up.left")
@@ -829,9 +1015,7 @@ private struct TabContentView: View {
                     Button {
                         QuickLookCoordinator.shared.claimFocus()
                         store.activatePane(pane.side)
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            store.expandAllTree(in: tab)
-                        }
+                        store.expandAllTree(in: tab)
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "list.bullet.indent")
@@ -891,6 +1075,7 @@ private struct TabContentView: View {
 
     private func gridView(items: [FileItem]) -> some View {
         let columns = [GridItem(.adaptive(minimum: 104, maximum: 128), spacing: 10)]
+        let coordSpace = marqueeSpaceName
         return GeometryReader { geo in
             ScrollView {
                 ZStack(alignment: .topLeading) {
@@ -906,11 +1091,8 @@ private struct TabContentView: View {
                                     isSelected: tab.selectedIDs.contains(item.id),
                                     isCut: store.isItemCut(item.url),
                                     isActivePane: isActive,
-                                    onSelect: { modifiers in
-                                        handleSelection(item: item, items: items, modifiers: modifiers)
-                                    },
-                                    onDoubleClick: {
-                                        store.openItem(item, in: pane)
+                                    onTap: {
+                                        handleItemTap(item: item, items: items)
                                     },
                                     onBeginDrag: {
                                         _ = store.beginInternalDrag(for: item, in: tab)
@@ -921,6 +1103,7 @@ private struct TabContentView: View {
                                         store.handleDroppedURLs(urls, into: item.url, copy: isOption)
                                     }
                                 )
+                                .modifier(TrackItemFrameModifier(id: item.id, coordinateSpace: coordSpace, registry: frameRegistry))
                                 .contextMenu {
                                     itemContextMenu(for: item)
                                 }
@@ -931,7 +1114,11 @@ private struct TabContentView: View {
                         emptySpaceClickLayer
                             .frame(maxWidth: .infinity, minHeight: 64)
                     }
+
+                    marqueeOverlay
                 }
+                .coordinateSpace(name: coordSpace)
+                .gesture(marqueeDragGesture)
             }
             .liquidGlassScrollEdge(enabled: store.isLiquidGlassEnabled)
             .contextMenu {
@@ -1292,7 +1479,7 @@ private struct TabContentView: View {
     }
 }
 
-/// 高密度树形单行文件条目视图（支持层级缩进、展开/收起三角、跨窗格拖放与文件夹拖入）
+/// 高密度树形单行文件条目视图（零延迟点击 + 预格式化元数据 + 未选中行右侧空白/属性列支持拖动框选 + 图标/文件名及已选中行支持跨窗格拖放）
 private struct FileRowView: View {
     let item: FileItem
     let displayName: String
@@ -1303,23 +1490,14 @@ private struct FileRowView: View {
     let isSelected: Bool
     let isCut: Bool
     let isActivePane: Bool
-    let folderSize: FolderSizeResult?
     let formattedDate: String
-    let onSelect: (NSEvent.ModifierFlags) -> Void
-    let onDoubleClick: () -> Void
+    let formattedSize: String
+    let onTap: () -> Void
     let onToggleExpand: (Bool) -> Void
     let onBeginDrag: () -> URL
     let onDropURLsIntoFolder: ([URL]) -> Void
 
     @State private var isDropTarget = false
-
-    private var sizeText: String {
-        if item.isBrowsableFolder {
-            if let folderSize { return ByteFormatters.format(folderSize.totalBytes) }
-            return "--"
-        }
-        return item.fileSize.map(ByteFormatters.format) ?? "--"
-    }
 
     private var rowBackground: Color {
         if isDropTarget { return Color.accentColor.opacity(0.28) }
@@ -1366,51 +1544,58 @@ private struct FileRowView: View {
                     }
                 }
 
-                Image(nsImage: IconCache.shared.icon(for: item, size: 17))
-                    .resizable()
-                    .frame(width: 17, height: 17)
+                // 图标 + 文件名区：未选中时仅此区域触发文件拖拽，右侧空白与属性列留给 Finder 风格鼠标拖动框选
+                HStack(spacing: 5) {
+                    Image(nsImage: IconCache.shared.icon(for: item, size: 17))
+                        .resizable()
+                        .frame(width: 17, height: 17)
 
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 4) {
-                        Text(displayName)
-                            .font(.system(size: 12.5, weight: item.isBrowsableFolder ? .medium : .regular))
-                            .foregroundStyle(primaryTextColor)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 4) {
+                            Text(displayName)
+                                .font(.system(size: 12.5, weight: item.isBrowsableFolder ? .medium : .regular))
+                                .foregroundStyle(primaryTextColor)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
 
-                        if !item.tags.isEmpty {
-                            HStack(spacing: 2) {
-                                ForEach(item.tags.prefix(3)) { tag in
-                                    Circle()
-                                        .fill(finderTagSwiftUIColor(tag.colorIndex))
-                                        .frame(width: 7, height: 7)
+                            if !item.tags.isEmpty {
+                                HStack(spacing: 2) {
+                                    ForEach(item.tags.prefix(3)) { tag in
+                                        Circle()
+                                            .fill(finderTagSwiftUIColor(tag.colorIndex))
+                                            .frame(width: 7, height: 7)
+                                    }
                                 }
                             }
+                            if isCut {
+                                Image(systemName: "scissors")
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(isSelected && isActivePane ? Color.white : Color.orange)
+                            }
+                            if item.isSymbolicLink {
+                                Image(systemName: "arrow.uturn.forward")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(secondaryTextColor)
+                            }
+                            if !item.isReadable {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(secondaryTextColor)
+                            }
                         }
-                        if isCut {
-                            Image(systemName: "scissors")
-                                .font(.system(size: 9.5))
-                                .foregroundStyle(isSelected && isActivePane ? Color.white : Color.orange)
-                        }
-                        if item.isSymbolicLink {
-                            Image(systemName: "arrow.uturn.forward")
-                                .font(.system(size: 9))
+                        if let rel = item.relativeSubpath {
+                            Text(rel)
+                                .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(secondaryTextColor)
+                                .lineLimit(1)
+                                .truncationMode(.head)
                         }
-                        if !item.isReadable {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(secondaryTextColor)
-                        }
-                    }
-                    if let rel = item.relativeSubpath {
-                        Text(rel)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(secondaryTextColor)
-                            .lineLimit(1)
-                            .truncationMode(.head)
                     }
                 }
+                .contentShape(Rectangle())
+                .modifier(ConditionalDraggableModifier(enabled: !isSelected, payload: onBeginDrag))
+
+                Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -1421,7 +1606,7 @@ private struct FileRowView: View {
                 .lineLimit(1)
                 .frame(width: 122, alignment: .leading)
 
-            Text(sizeText)
+            Text(formattedSize)
                 .font(.system(size: 11.5))
                 .foregroundStyle(secondaryTextColor)
                 .monospacedDigit()
@@ -1444,9 +1629,8 @@ private struct FileRowView: View {
         )
         .opacity(isCut ? 0.45 : (item.isHidden ? 0.65 : 1.0))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { onDoubleClick() }
-        .onTapGesture { onSelect(NSEvent.modifierFlags) }
-        .draggable(onBeginDrag())
+        .onTapGesture { onTap() }
+        .modifier(ConditionalDraggableModifier(enabled: isSelected, payload: onBeginDrag))
         .modifier(ConditionalFolderDropModifier(
             isFolder: item.isBrowsableFolder,
             isDropTarget: $isDropTarget,
@@ -1455,15 +1639,14 @@ private struct FileRowView: View {
     }
 }
 
-/// 图标网格单项视图（支持跨窗格拖放与文件夹拖入）
+/// 图标网格单项视图（零延迟点击 + 跨窗格拖放 + 空白处拖动框选多选）
 private struct GridTileView: View {
     let item: FileItem
     let displayName: String
     let isSelected: Bool
     let isCut: Bool
     let isActivePane: Bool
-    let onSelect: (NSEvent.ModifierFlags) -> Void
-    let onDoubleClick: () -> Void
+    let onTap: () -> Void
     let onBeginDrag: () -> URL
     let onDropURLsIntoFolder: ([URL]) -> Void
 
@@ -1496,8 +1679,7 @@ private struct GridTileView: View {
         )
         .opacity(isCut ? 0.45 : (item.isHidden ? 0.65 : 1.0))
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { onDoubleClick() }
-        .onTapGesture { onSelect(NSEvent.modifierFlags) }
+        .onTapGesture { onTap() }
         .draggable(onBeginDrag())
         .modifier(ConditionalFolderDropModifier(
             isFolder: item.isBrowsableFolder,

@@ -289,10 +289,15 @@ final class WayfinderCoreTests: XCTestCase {
         XCTAssertTrue(capped.expandedFolderURLs.contains(dirA.standardizedFileURL))
         XCTAssertTrue(capped.expandedFolderURLs.contains(dirB.standardizedFileURL))
 
-        // 旧版 AppPreferences JSON（无 appearanceStyle 字段）向后兼容默认 liquidGlass
+        // 旧版 AppPreferences JSON（无 appearanceStyle / lockRightPaneToDownloads 字段）向后兼容默认值
         let legacyJSON = #"{"language":"zh-Hans","showFileExtensions":true}"#.data(using: .utf8)!
         let decoded = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
         XCTAssertEqual(decoded.appearanceStyle, .liquidGlass)
+        XCTAssertTrue(decoded.lockRightPaneToDownloads)
+
+        let unlockedJSON = #"{"lockRightPaneToDownloads":false}"#.data(using: .utf8)!
+        let unlocked = try JSONDecoder().decode(AppPreferences.self, from: unlockedJSON)
+        XCTAssertFalse(unlocked.lockRightPaneToDownloads)
 
         // 标签栏绝对路径从后往前按完整目录层自适应截断
         let samplePath = "/Users/lixiang/Work/01_projects/manuscript/01_Nature_Food"
@@ -311,6 +316,26 @@ final class WayfinderCoreTests: XCTestCase {
         XCTAssertEqual(
             SystemIntegrationService.abbreviatePathFromEnd(samplePath, maxWidth: 18, measure: charWidth),
             "…/01_Nature_Food"
+        )
+
+        // 鼠标拖动框选（Marquee）矩形归一化与普通/Cmd/Shift 多选集合运算
+        let rect = MarqueeSelectionMath.normalizedRect(from: CGPoint(x: 200, y: 180), to: CGPoint(x: 40, y: 30))
+        XCTAssertEqual(rect, CGRect(x: 40, y: 30, width: 160, height: 150))
+
+        let idA = FileID(device: 1, inode: 101)
+        let idB = FileID(device: 1, inode: 102)
+        let idC = FileID(device: 1, inode: 103)
+        XCTAssertEqual(
+            MarqueeSelectionMath.computeSelection(hitIDs: [idB, idC], baseSelection: [idA], isCommand: false, isShift: false),
+            [idB, idC]
+        )
+        XCTAssertEqual(
+            MarqueeSelectionMath.computeSelection(hitIDs: [idB, idC], baseSelection: [idA, idB], isCommand: false, isShift: true),
+            [idA, idB, idC]
+        )
+        XCTAssertEqual(
+            MarqueeSelectionMath.computeSelection(hitIDs: [idB, idC], baseSelection: [idA, idB], isCommand: true, isShift: false),
+            [idA, idC]
         )
     }
 }
