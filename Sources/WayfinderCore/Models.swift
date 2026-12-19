@@ -525,9 +525,36 @@ public enum AppLanguage: String, CaseIterable, Codable, Sendable {
     }
 }
 
+/// 窗口视觉材质风格（默认 macOS 原生液态玻璃 Liquid Glass）
+public enum AppAppearanceStyle: String, CaseIterable, Codable, Sendable {
+    case liquidGlass = "liquidGlass"
+    case classic = "classic"
+}
+
+/// 递归展开目录树快照结果（含安全截断标志，防止超大目录卡死）
+public struct TreeExpansionSnapshot: Sendable {
+    public let expandedFolderURLs: Set<URL>
+    public let childrenByFolder: [URL: [FileItem]]
+    public let totalItemCount: Int
+    public let reachedLimit: Bool
+
+    public init(
+        expandedFolderURLs: Set<URL>,
+        childrenByFolder: [URL: [FileItem]],
+        totalItemCount: Int,
+        reachedLimit: Bool
+    ) {
+        self.expandedFolderURLs = expandedFolderURLs
+        self.childrenByFolder = childrenByFolder
+        self.totalItemCount = totalItemCount
+        self.reachedLimit = reachedLimit
+    }
+}
+
 /// 用户偏好配置
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var language: AppLanguage = .zhHans
+    public var appearanceStyle: AppAppearanceStyle = .liquidGlass
     public var returnKeyBehavior: ReturnKeyBehavior = .rename
     public var doubleClickEmptyGoesUp: Bool = true
     public var extractArchivesOnDoubleClick: Bool = true
@@ -546,6 +573,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? .zhHans
+        self.appearanceStyle = try c.decodeIfPresent(AppAppearanceStyle.self, forKey: .appearanceStyle) ?? .liquidGlass
         self.returnKeyBehavior = try c.decodeIfPresent(ReturnKeyBehavior.self, forKey: .returnKeyBehavior) ?? .rename
         self.doubleClickEmptyGoesUp = try c.decodeIfPresent(Bool.self, forKey: .doubleClickEmptyGoesUp) ?? true
         self.extractArchivesOnDoubleClick = try c.decodeIfPresent(Bool.self, forKey: .extractArchivesOnDoubleClick) ?? true

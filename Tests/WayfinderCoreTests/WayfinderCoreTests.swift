@@ -238,4 +238,79 @@ final class WayfinderCoreTests: XCTestCase {
         XCTAssertTrue(deeplink?.absoluteString.contains("file-search/search-files") == true)
         XCTAssertTrue(deeplink?.absoluteString.contains("fallbackText=") == true)
     }
+
+    func testCollectTreeExpansionAndAppearancePreferences() throws {
+        // 构造三级目录树 + 隐藏子目录 + 循环符号链接
+        let dirA = sandboxURL.appendingPathComponent("A", isDirectory: true)
+        let dirA1 = dirA.appendingPathComponent("A1", isDirectory: true)
+        let dirA2 = dirA1.appendingPathComponent("A2", isDirectory: true)
+        let dirB = sandboxURL.appendingPathComponent("B", isDirectory: true)
+        let hiddenDir = sandboxURL.appendingPathComponent(".hidden_dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirA2, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dirB, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: hiddenDir, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: dirA2.appendingPathComponent("leaf.txt"))
+        try Data("b".utf8).write(to: dirB.appendingPathComponent("notes.md"))
+        try Data("h".utf8).write(to: hiddenDir.appendingPathComponent("secret.txt"))
+        try FileManager.default.createSymbolicLink(
+            at: dirB.appendingPathComponent("loop_link"),
+            withDestinationURL: sandboxURL
+        )
+
+        // 默认不显示隐藏目录，应展开 A, B, A1, A2 共 4 个目录且无死循环
+        let snapshot = service.collectTreeExpansion(
+            at: sandboxURL,
+            showHidden: false,
+            sort: SortDescriptorConfig()
+        )
+        XCTAssertEqual(snapshot.expandedFolderURLs.count, 4)
+        XCTAssertFalse(snapshot.reachedLimit)
+        XCTAssertTrue(snapshot.expandedFolderURLs.contains(dirA2.standardizedFileURL))
+        XCTAssertFalse(snapshot.expandedFolderURLs.contains(hiddenDir.standardizedFileURL))
+
+        // 显示隐藏目录时应包含 .hidden_dir（共 5 个目录）
+        let snapshotHidden = service.collectTreeExpansion(
+            at: sandboxURL,
+            showHidden: true,
+            sort: SortDescriptorConfig()
+        )
+        XCTAssertEqual(snapshotHidden.expandedFolderURLs.count, 5)
+        XCTAssertTrue(snapshotHidden.expandedFolderURLs.contains(hiddenDir.standardizedFileURL))
+
+        // BFS 上限保护：maxFolders = 2 时优先展开顶层 A 与 B 并标记 reachedLimit
+        let capped = service.collectTreeExpansion(
+            at: sandboxURL,
+            showHidden: false,
+            sort: SortDescriptorConfig(),
+            maxFolders: 2
+        )
+        XCTAssertEqual(capped.expandedFolderURLs.count, 2)
+        XCTAssertTrue(capped.reachedLimit)
+        XCTAssertTrue(capped.expandedFolderURLs.contains(dirA.standardizedFileURL))
+        XCTAssertTrue(capped.expandedFolderURLs.contains(dirB.standardizedFileURL))
+
+        // 旧版 AppPreferences JSON（无 appearanceStyle 字段）向后兼容默认 liquidGlass
+        let legacyJSON = #"{"language":"zh-Hans","showFileExtensions":true}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        XCTAssertEqual(decoded.appearanceStyle, .liquidGlass)
+
+        // 标签栏绝对路径从后往前按完整目录层自适应截断
+        let samplePath = "/Users/lixiang/Work/01_projects/manuscript/01_Nature_Food"
+        let charWidth: (String) -> Double = { Double($0.count) }
+        // 宽度足够时显示完整绝对路径
+        XCTAssertEqual(
+            SystemIntegrationService.abbreviatePathFromEnd(samplePath, maxWidth: 80, measure: charWidth),
+            samplePath
+        )
+        // 宽度仅够容纳后两层时按完整目录边界截断为 …/manuscript/01_Nature_Food
+        XCTAssertEqual(
+            SystemIntegrationService.abbreviatePathFromEnd(samplePath, maxWidth: 30, measure: charWidth),
+            "…/manuscript/01_Nature_Food"
+        )
+        // 更窄时仅保留最后一层
+        XCTAssertEqual(
+            SystemIntegrationService.abbreviatePathFromEnd(samplePath, maxWidth: 18, measure: charWidth),
+            "…/01_Nature_Food"
+        )
+    }
 }

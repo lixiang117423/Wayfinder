@@ -58,7 +58,7 @@ struct WayfinderApp: App {
                 }
         }
         .defaultSize(width: 1360, height: 840)
-        .windowToolbarStyle(.unified(showsTitle: false))
+        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
         .commands {
             WayfinderMenuCommands(store: store)
         }
@@ -73,9 +73,18 @@ struct WayfinderApp: App {
 struct MainWorkspaceView: View {
     @ObservedObject var store: WorkspaceStore
     @State private var keyboardMonitor = KeyboardEventMonitor()
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var glassActive: Bool {
+        store.isLiquidGlassEnabled && !reduceTransparency
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
+            WindowChromeConfigurator(isGlassStyle: glassActive)
+                .frame(width: 1, height: 1)
+                .allowsHitTesting(false)
+
             // 挂载于主窗口响应链的 Quick Look 原生控制宿主
             QuickLookResponderHost()
                 .frame(width: 1, height: 1)
@@ -84,7 +93,7 @@ struct MainWorkspaceView: View {
             HSplitView {
                 if store.showSidebar {
                     SidebarView(store: store)
-                        .frame(minWidth: 195, idealWidth: 230, maxWidth: 320)
+                        .frame(minWidth: 196, idealWidth: 228, maxWidth: 320)
                 }
 
                 if store.isDualPane {
@@ -102,9 +111,10 @@ struct MainWorkspaceView: View {
 
                 if store.showInspector {
                     InspectorView(store: store)
-                        .frame(minWidth: 250, idealWidth: 290, maxWidth: 380)
+                        .frame(minWidth: 252, idealWidth: 290, maxWidth: 380)
                 }
             }
+            .background(Color(nsColor: .textBackgroundColor))
 
             if let toast = store.toast {
                 toastOverlay(toast)
@@ -144,6 +154,22 @@ struct MainWorkspaceView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 74)
                 .help(store.t("切换列表 / 图标视图", "Switch Details List / Icon Grid View"))
+
+                // 一键展开 / 收起全部子目录（树形 Tree 视图单向互斥切换）
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.toggleExpandAllTreeInActiveTab()
+                    }
+                } label: {
+                    let isExpanded = store.activeTab.isExpandingTree || !store.activeTab.expandedFolderURLs.isEmpty
+                    Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "list.bullet.indent")
+                        .foregroundStyle(isExpanded ? Color.accentColor : Color.secondary)
+                }
+                .help(
+                    store.activeTab.expandedFolderURLs.isEmpty
+                        ? store.t("一键展开全部文件（树形视图，Cmd+Opt+E）", "Expand All Folders as Tree (Cmd+Opt+E)")
+                        : store.t("一键收起全部子目录 (Cmd+Opt+E)", "Collapse All Folders (Cmd+Opt+E)")
+                )
 
                 Menu {
                     ForEach(GroupKey.allCases, id: \.self) { key in
@@ -302,13 +328,14 @@ struct MainWorkspaceView: View {
                 .font(.system(size: 12, weight: .medium))
                 .lineLimit(2)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .stroke(Color.primary.opacity(0.12), lineWidth: 0.8)
+        .padding(.horizontal, 15)
+        .padding(.vertical, 8.5)
+        .floatingGlassCapsule(
+            enabled: store.isLiquidGlassEnabled,
+            fallbackFill: Color(nsColor: .windowBackgroundColor).opacity(0.95),
+            fallbackStroke: Color.primary.opacity(0.14),
+            fallbackStrokeWidth: 0.8
         )
-        .shadow(color: Color.black.opacity(0.16), radius: 10, y: 4)
+        .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
     }
 }

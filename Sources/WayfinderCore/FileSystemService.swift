@@ -628,4 +628,92 @@ public final class FileSystemService: @unchecked Sendable {
         let prefix = ancPath.hasSuffix("/") ? ancPath : ancPath + "/"
         return candPath.hasPrefix(prefix)
     }
+
+    /// 广度优先（BFS）递归收集可展开子目录快照，供树形视图“一键展开全部”使用
+    /// 采用层级优先遍历、符号链接跳过与上限保护，避免超大目录或循环链接卡死主线程
+    public func collectTreeExpansion(
+        at rootURL: URL,
+        showHidden: Bool,
+        sort: SortDescriptorConfig,
+        folderSizes: [URL: FolderSizeResult] = [:],
+        maxDepth: Int = 8,
+        maxFolders: Int = 400,
+        maxTotalItems: Int = 5_000
+    ) -> TreeExpansionSnapshot {
+        let rootStd = rootURL.standardizedFileURL
+        guard let rootItems = try? listDirectory(
+            at: rootStd,
+            showHidden: showHidden,
+            sort: sort,
+            folderSizes: folderSizes
+        ) else {
+            return TreeExpansionSnapshot(
+                expandedFolderURLs: [],
+                childrenByFolder: [:],
+                totalItemCount: 0,
+                reachedLimit: false
+            )
+        }
+
+        var expanded: Set<URL> = []
+        var childrenMap: [URL: [FileItem]] = [:]
+        var visitedCanonical: Set<String> = [rootStd.resolvingSymlinksInPath().standardizedFileURL.path]
+        var totalItems = rootItems.count
+        var reachedLimit = false
+
+        var queue: [(url: URL, depth: Int)] = []
+        for item in rootItems where item.isBrowsableFolder && !item.isSymbolicLink {
+            queue.append((item.url.standardizedFileURL, 1))
+        }
+
+        var head = 0
+        while head < queue.count {
+            if Task.isCancelled { break }
+            let (folderURL, depth) = queue[head]
+            head += 1
+
+            if depth > maxDepth {
+                reachedLimit = true
+                continue
+            }
+            if expanded.count >= maxFolders || totalItems >= maxTotalItems {
+                reachedLimit = true
+                break
+            }
+
+            let canonical = folderURL.resolvingSymlinksInPath().standardizedFileURL.path
+            if visitedCanonical.contains(canonical) {
+                continue
+            }
+            visitedCanonical.insert(canonical)
+
+            guard let children = try? listDirectory(
+                at: folderURL,
+                showHidden: showHidden,
+                sort: sort,
+                folderSizes: folderSizes
+            ) else {
+                continue
+            }
+
+            expanded.insert(folderURL)
+            childrenMap[folderURL] = children
+            totalItems += children.count
+
+            if depth < maxDepth {
+                for child in children where child.isBrowsableFolder && !child.isSymbolicLink {
+                    queue.append((child.url.standardizedFileURL, depth + 1))
+                }
+            } else if children.contains(where: { $0.isBrowsableFolder && !$0.isSymbolicLink }) {
+                reachedLimit = true
+            }
+        }
+
+        return TreeExpansionSnapshot(
+            expandedFolderURLs: expanded,
+            childrenByFolder: childrenMap,
+            totalItemCount: totalItems,
+            reachedLimit: reachedLimit
+        )
+    }
 }

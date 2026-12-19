@@ -120,6 +120,13 @@ public enum L10n {
         }
     }
 
+    public static func appearanceStyleTitle(_ style: AppAppearanceStyle, lang: AppLanguage) -> String {
+        switch style {
+        case .liquidGlass: return text("通透现代（Chrome + 玻璃侧边栏）", "Modern Chrome + Glass", lang: lang)
+        case .classic: return text("经典简约", "Classic", lang: lang)
+        }
+    }
+
     public static func groupSectionTitle(_ raw: String, lang: AppLanguage) -> String {
         guard lang == .zhHans else { return raw }
         switch raw {

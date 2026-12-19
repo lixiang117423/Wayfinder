@@ -363,6 +363,36 @@ public enum SystemIntegrationService {
         }
     }
 
+    /// 优先返回完整 POSIX 绝对路径；当宽度不足时按目录层级从后往前保留尽可能多的完整后缀层（`…/parent/current`）
+    public static func abbreviatePathFromEnd(
+        _ fullPath: String,
+        maxWidth: Double,
+        measure: (String) -> Double
+    ) -> String {
+        guard !fullPath.isEmpty else { return "" }
+        if fullPath == "/" || maxWidth <= 0 || measure(fullPath) <= maxWidth {
+            return fullPath
+        }
+
+        let parts = fullPath.split(separator: "/").map(String.init)
+        guard !parts.isEmpty else { return fullPath }
+
+        var bestCandidate: String? = nil
+        var suffixParts: [String] = []
+        for component in parts.reversed() {
+            suffixParts.insert(component, at: 0)
+            let isFull = (suffixParts.count == parts.count)
+            let candidate = isFull ? ("/" + suffixParts.joined(separator: "/")) : ("…/" + suffixParts.joined(separator: "/"))
+            if measure(candidate) <= maxWidth {
+                bestCandidate = candidate
+            } else {
+                break
+            }
+        }
+
+        return bestCandidate ?? ("…/" + parts[parts.count - 1])
+    }
+
     /// 检测本机已安装的终端应用列表
     public static func installedTerminalApps() -> [String] {
         let candidates = ["Terminal", "iTerm", "Ghostty", "Warp", "WezTerm"]

@@ -5,6 +5,9 @@ All notable changes to **Wayfinder** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Tab-bar absolute path readout (`TabBarPathDisplayView` + `SystemIntegrationService.abbreviatePathFromEnd`): displays the active tab's full POSIX absolute path in the open space of the tab strip, automatically showing as many complete trailing directory levels (`…/parent/current`) as fit when narrow, with hover tooltip and single-click copy.
+- Modern Chrome-inspired top chrome + native translucent glass sidebar (`LiquidGlassStyles.swift` + `AppAppearanceStyle.liquidGlass` default): compact unified toolbar, Chrome-style connected active tabs seamlessly merged into a crisp Omnibox address bar & matching search pill, circular hover nav buttons, native `behindWindow` translucent sidebar/inspector, floating Liquid Glass toasts/drop pills, and `.scrollEdgeEffectStyle(.soft)` edge fading, with Reduce Transparency fallback and live switcher in Settings (`Cmd+,`).
+- Mutually exclusive one-click recursive Tree Expand/Collapse toggle (`FileSystemService.collectTreeExpansion` BFS engine with symlink-cycle protection & safety caps): shows only `一键展开` when collapsed and only `一键收起` once expanded (single-line pill, never wraps), accessible from top toolbar (`Cmd+Opt+E`), each pane's list header, View menu, and blank-area context menu.
 - Raycast-style search engine (`SearchEngine` + `FuzzySearchScorer`): multi-token & fuzzy subsequence matching, recency + relevance ranking, Whole-Mac Spotlight search (`Cmd+Opt+F`), `fd`-accelerated subfolder search with native fallback, and "Jump to Containing Folder" for search hits.
 - One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
 

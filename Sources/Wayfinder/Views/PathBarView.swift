@@ -134,14 +134,15 @@ public struct PathBarView: View {
                     .buttonStyle(.plain)
                     .help(store.t("取消 (Esc)", "Cancel (Esc)"))
                 }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4.5)
+                .frame(height: 28)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    Capsule()
                         .fill(Color(nsColor: .textBackgroundColor))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    Capsule()
                         .stroke(Color.accentColor, lineWidth: 1.5)
                 )
             } else {
@@ -164,8 +165,8 @@ public struct PathBarView: View {
                             }
                             Spacer(minLength: 20)
                         }
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 3.5)
                     }
                     .onChange(of: tab.currentURL) { _, _ in
                         if let last = breadcrumbs.last {
@@ -173,66 +174,62 @@ public struct PathBarView: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+                    Capsule()
+                        .fill(Color.primary.opacity(0.055))
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.primary.opacity(0.1), lineWidth: 0.8)
-                )
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
                 .onTapGesture {
                     beginPathEdit()
                 }
                 .help(store.t("单击空白处或按 Cmd+L 编辑路径（支持 Tab 补全）", "Click empty area or press Cmd+L to edit path (Tab to autocomplete)"))
             }
 
-            Menu {
-                if store.pathHistory.isEmpty {
-                    Text(store.t("暂无历史路径", "No history yet"))
-                } else {
-                    ForEach(store.pathHistory, id: \.self) { path in
-                        Button(path) {
-                            tab.navigate(to: URL(fileURLWithPath: path))
+            HStack(spacing: 2) {
+                Menu {
+                    if store.pathHistory.isEmpty {
+                        Text(store.t("暂无历史路径", "No history yet"))
+                    } else {
+                        ForEach(store.pathHistory, id: \.self) { path in
+                            Button(path) {
+                                tab.navigate(to: URL(fileURLWithPath: path))
+                            }
                         }
                     }
+                } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 26)
                 }
-            } label: {
-                Image(systemName: "clock.arrow.circlepath")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 20, height: 22)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 20)
-            .help(store.t("历史路径", "Recent Path History"))
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 26, height: 26)
+                .help(store.t("历史路径", "Recent Path History"))
 
-            Button {
-                store.copyPath(tab.currentURL)
-            } label: {
-                Image(systemName: "doc.on.clipboard")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(store.t("复制当前目录路径", "Copy current folder path"))
+                Button {
+                    store.copyPath(tab.currentURL)
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 26)
+                }
+                .buttonStyle(.plain)
+                .help(store.t("复制当前目录路径", "Copy current folder path"))
 
-            Button {
-                store.openInTerminal(tab.currentURL)
-            } label: {
-                Image(systemName: "terminal")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+                Button {
+                    store.openInTerminal(tab.currentURL)
+                } label: {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 26)
+                }
+                .buttonStyle(.plain)
+                .help(store.t("在 \(store.preferences.preferredTerminalApp) 中打开", "Open in \(store.preferences.preferredTerminalApp)"))
             }
-            .buttonStyle(.plain)
-            .help(store.t("在 \(store.preferences.preferredTerminalApp) 中打开", "Open in \(store.preferences.preferredTerminalApp)"))
         }
         .onChange(of: store.focusPathBarTrigger) { _, _ in
             if isActivePane {

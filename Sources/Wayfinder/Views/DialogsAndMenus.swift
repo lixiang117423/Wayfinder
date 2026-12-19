@@ -595,13 +595,24 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
-            Section(store.t("界面语言", "Language")) {
+            Section(store.t("界面语言与外观", "Language & Appearance")) {
                 Picker(store.t("显示语言", "Interface Language"), selection: $store.preferences.language) {
                     ForEach(AppLanguage.allCases, id: \.self) { lang in
                         Text(lang.displayTitle).tag(lang)
                     }
                 }
                 .pickerStyle(.segmented)
+
+                Picker(store.t("窗口材质风格", "Visual Style"), selection: $store.preferences.appearanceStyle) {
+                    ForEach(AppAppearanceStyle.allCases, id: \.self) { style in
+                        Text(L10n.appearanceStyleTitle(style, lang: store.lang)).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(store.t("现代风格采用 Chrome 风格清爽连体标签 + 白色地址栏 + 原生通透玻璃侧边栏与悬浮液态玻璃提示。", "Modern style combines Chrome-like connected tabs & bright omnibox with translucent glass sidebar and floating Liquid Glass overlays."))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
             }
 
             Section(store.t("快捷键与交互", "Keyboard & Navigation")) {
@@ -807,6 +818,17 @@ public struct WayfinderMenuCommands: Commands {
             Button(store.t("图标网格视图", "Icon Grid View")) { store.activeTab.setViewMode(.grid) }
                 .keyboardShortcut("2", modifiers: .command)
 
+            Button(store.t("一键展开全部子目录（树形）", "Expand All Folders (Tree)")) {
+                store.expandAllTree(in: store.activeTab)
+            }
+            .keyboardShortcut("e", modifiers: [.command, .option])
+
+            Button(store.t("全部收起子目录", "Collapse All Folders")) {
+                store.activeTab.collapseAllFolders()
+            }
+            .keyboardShortcut("e", modifiers: [.command, .option, .shift])
+            .disabled(store.activeTab.expandedFolderURLs.isEmpty && !store.activeTab.isExpandingTree)
+
             Menu(store.t("分组方式", "Group By")) {
                 ForEach(GroupKey.allCases, id: \.self) { key in
                     Button {
@@ -831,6 +853,20 @@ public struct WayfinderMenuCommands: Commands {
                         HStack {
                             Text(language.displayTitle)
                             if store.preferences.language == language { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+
+            Menu(store.t("外观材质风格", "Appearance Style")) {
+                ForEach(AppAppearanceStyle.allCases, id: \.self) { style in
+                    Button {
+                        store.preferences.appearanceStyle = style
+                        store.savePreferences()
+                    } label: {
+                        HStack {
+                            Text(L10n.appearanceStyleTitle(style, lang: store.lang))
+                            if store.preferences.appearanceStyle == style { Image(systemName: "checkmark") }
                         }
                     }
                 }

@@ -16,6 +16,11 @@ public struct InspectorView: View {
     @State private var inspectedURL: URL? = nil
     @State private var previewTask: Task<Void, Never>? = nil
     @State private var checksumTask: Task<Void, Never>? = nil
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var glassActive: Bool {
+        store.isLiquidGlassEnabled && !reduceTransparency
+    }
 
     private static let detailDateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -65,7 +70,14 @@ public struct InspectorView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .background(.ultraThinMaterial)
+        .liquidGlassScrollEdge(enabled: store.isLiquidGlassEnabled)
+        .background {
+            if glassActive {
+                NativeTranslucentSurface(enabled: true, material: .sidebar)
+            } else {
+                Color(nsColor: .windowBackgroundColor)
+            }
+        }
     }
 
     @ViewBuilder
@@ -131,10 +143,11 @@ public struct InspectorView: View {
         Button(action: action) {
             Label(title, systemImage: icon)
                 .font(.system(size: 11, weight: .medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .lineLimit(1)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
                 .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    Capsule()
                         .fill(Color.primary.opacity(0.06))
                 )
         }

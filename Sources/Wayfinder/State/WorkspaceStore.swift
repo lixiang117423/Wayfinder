@@ -226,6 +226,7 @@ public final class TabState: ObservableObject, Identifiable {
     @Published public var folderSizes: [URL: FolderSizeResult] = [:]
     @Published public var expandedFolderURLs: Set<URL> = []
     @Published public var expandedChildrenCache: [URL: [FileItem]] = [:]
+    @Published public var isExpandingTree: Bool = false
     @Published public var errorMessage: String? = nil
     @Published public var availableSpace: Int64? = nil
 
@@ -234,6 +235,7 @@ public final class TabState: ObservableObject, Identifiable {
     private let watcher = DirectoryWatcher()
     private var sizeCalculationTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
+    private var expandAllTask: Task<Void, Never>?
 
     /// 导航完成回调（供 WorkspaceStore 记录最近访问与读取目录视图记忆）
     public var onNavigate: ((URL) -> Void)?
@@ -352,6 +354,7 @@ public final class TabState: ObservableObject, Identifiable {
     deinit {
         sizeCalculationTask?.cancel()
         searchTask?.cancel()
+        expandAllTask?.cancel()
         watcher.stop()
     }
 
@@ -382,6 +385,8 @@ public final class TabState: ObservableObject, Identifiable {
             collapsedGroupIDs.removeAll()
             expandedFolderURLs.removeAll()
             expandedChildrenCache.removeAll()
+            isExpandingTree = false
+            expandAllTask?.cancel()
             searchTask?.cancel()
             onNavigate?(validURL)
             reload()
@@ -529,7 +534,55 @@ public final class TabState: ObservableObject, Identifiable {
         selectedIDs = selectedIDs.intersection(validIDs)
     }
 
+    /// 当前目录是否存在可展开的子文件夹
+    public var hasExpandableFolders: Bool {
+        items.contains(where: \.isBrowsableFolder)
+    }
+
+    /// 异步一键展开当前目录全部子文件夹（自动切换为树形列表模式并带安全上限）
+    public func expandAllFolders(onComplete: ((TreeExpansionSnapshot) -> Void)? = nil) {
+        expandAllTask?.cancel()
+        if viewMode != .list {
+            setViewMode(.list)
+        }
+        if groupKey != .none {
+            setGroupKey(.none)
+        }
+        if !filterQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            filterQuery = ""
+        }
+
+        let targetURL = currentURL.standardizedFileURL
+        let showHidden = showHiddenFiles
+        let sort = sortConfig
+        let sizes = folderSizes
+        let svc = service
+        isExpandingTree = true
+
+        expandAllTask = Task.detached(priority: .userInitiated) {
+            let snapshot = svc.collectTreeExpansion(
+                at: targetURL,
+                showHidden: showHidden,
+                sort: sort,
+                folderSizes: sizes
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard !Task.isCancelled, self.currentURL.standardizedFileURL == targetURL else {
+                    self.isExpandingTree = false
+                    return
+                }
+                self.expandedChildrenCache = snapshot.childrenByFolder
+                self.expandedFolderURLs = snapshot.expandedFolderURLs
+                self.isExpandingTree = false
+                onComplete?(snapshot)
+            }
+        }
+    }
+
     public func collapseAllFolders() {
+        expandAllTask?.cancel()
+        isExpandingTree = false
         expandedFolderURLs.removeAll()
         expandedChildrenCache.removeAll()
         let validIDs = Set(visibleItems.map(\.id))
@@ -1139,6 +1192,46 @@ public final class WorkspaceStore: ObservableObject {
         rightPane.activeTab.reload(preservingSelection: true)
         refreshVolumes()
         treeRefreshToken = UUID()
+    }
+
+    /// 当前是否启用液态玻璃风格
+    public var isLiquidGlassEnabled: Bool {
+        preferences.appearanceStyle == .liquidGlass
+    }
+
+    /// 一键展开指定标签页的全部树形子目录并反馈统计
+    public func expandAllTree(in tab: TabState) {
+        tab.expandAllFolders { [weak self] snapshot in
+            guard let self else { return }
+            if snapshot.expandedFolderURLs.isEmpty {
+                self.showToast(self.t("当前目录没有可展开的子文件夹", "No subfolders to expand"))
+            } else if snapshot.reachedLimit {
+                self.showToast(
+                    self.t(
+                        "已展开 \(snapshot.expandedFolderURLs.count) 个文件夹（共 \(snapshot.totalItemCount) 项，已达安全上限）",
+                        "Expanded \(snapshot.expandedFolderURLs.count) folders (\(snapshot.totalItemCount) items, safety cap reached)"
+                    )
+                )
+            } else {
+                self.showToast(
+                    self.t(
+                        "已一键展开全部 \(snapshot.expandedFolderURLs.count) 个文件夹（共 \(snapshot.totalItemCount) 项）",
+                        "Expanded all \(snapshot.expandedFolderURLs.count) folders (\(snapshot.totalItemCount) items)"
+                    )
+                )
+            }
+        }
+    }
+
+    /// 顶部工具栏与快捷键：一键展开/收起当前激活窗格的全部树形子目录
+    public func toggleExpandAllTreeInActiveTab() {
+        let tab = activeTab
+        if tab.isExpandingTree || !tab.expandedFolderURLs.isEmpty {
+            tab.collapseAllFolders()
+            showToast(t("已收起全部子目录", "Collapsed all folders"))
+        } else {
+            expandAllTree(in: tab)
+        }
     }
 
     // MARK: - 导航、打开与键入定位

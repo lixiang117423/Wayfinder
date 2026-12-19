@@ -31,6 +31,11 @@ public struct SidebarView: View {
     @State private var draggingFavoriteID: String? = nil
     @State private var highlightedDropID: String? = nil
     @State private var isQuickAccessDropTargeted = false
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var glassActive: Bool {
+        store.isLiquidGlassEnabled && !reduceTransparency
+    }
 
     public init(store: WorkspaceStore) {
         self.store = store
@@ -56,7 +61,14 @@ public struct SidebarView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 10)
         }
-        .background(.ultraThinMaterial)
+        .liquidGlassScrollEdge(enabled: store.isLiquidGlassEnabled)
+        .background {
+            if glassActive {
+                NativeTranslucentSurface(enabled: true, material: .sidebar)
+            } else {
+                Color(nsColor: .windowBackgroundColor)
+            }
+        }
     }
 
     // MARK: - 快速访问 (Quick Access)
