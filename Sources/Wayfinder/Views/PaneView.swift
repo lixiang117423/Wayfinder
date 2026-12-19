@@ -1152,7 +1152,7 @@ private struct TabContentView: View {
         return (item.name as NSString).deletingPathExtension
     }
 
-    // MARK: - 右键菜单（首项直接为「复制路径」，无需进子菜单）
+    // MARK: - 右键菜单（首项「复制路径」、次项「移到废纸篓」，高频操作一触即达）
 
     private func isArchive(_ item: FileItem) -> Bool {
         SystemIntegrationService.isSupportedArchive(item.url)
@@ -1164,6 +1164,12 @@ private struct TabContentView: View {
         Button(store.t("复制路径 (Cmd+Shift+C)", "Copy Path (Cmd+Shift+C)")) {
             ensureSelectedForContextAction(item)
             store.copySelectedPaths(style: .posix)
+        }
+
+        // 第二选项：移到废纸篓
+        Button(store.t("移到废纸篓 (Cmd+Backspace)", "Move to Trash (Cmd+Backspace)"), role: .destructive) {
+            ensureSelectedForContextAction(item)
+            store.moveSelectedToTrash()
         }
 
         Divider()
@@ -1295,13 +1301,6 @@ private struct TabContentView: View {
         }
         Button(store.t("在访达中显示", "Reveal in Finder")) {
             store.revealInFinder([item.url])
-        }
-
-        Divider()
-
-        Button(store.t("移到废纸篓 (Cmd+Backspace)", "Move to Trash (Cmd+Backspace)"), role: .destructive) {
-            ensureSelectedForContextAction(item)
-            store.moveSelectedToTrash()
         }
     }
 
