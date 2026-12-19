@@ -25,6 +25,7 @@ All notable changes to **Wayfinder** are documented in this file.
 - One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
 
 ### Changed
+- Fixed `IconCache` folder icon pollution where the first rendered custom-icon folder (e.g., an Adobe Illustrator folder) overwrote the shared generic folder icon cache key; generic folders and extensions now fetch clean `UTType` system icons while custom/system folders cache independently by path.
 - Moved "Move to Trash (移到废纸篓)" to the 2nd item in the file context menu (immediately after "Copy Path / 复制路径").
 - Hidden Recent Folders, Locations, Tags, and Folder Tree sidebar sections by default (showing only Quick Access), with toggles available in Settings (`Cmd+,`).
 - Removed redundant trailing color dot on colored Quick Access sidebar rows while keeping colored folder icons and selection tints.

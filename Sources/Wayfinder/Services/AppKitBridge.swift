@@ -1,40 +1,87 @@
 // AppKit 原生能力桥接：系统图标缓存、Quick Look 面板、全局键盘事件（Space 预览 + Return 重命名 + 键入定位）与系统集成
 
 import AppKit
+import Darwin
 import Foundation
 import Quartz
 import SwiftUI
+import UniformTypeIdentifiers
 import WayfinderCore
 
-/// 线程安全的文件系统图标缓存
+/// 线程安全的文件系统图标缓存（通用文件夹与扩展名采用 UTType 标准系统图标，自定义/系统特殊文件夹按独立路径缓存，彻底杜绝图标串污染）
 @MainActor
 public final class IconCache {
     public static let shared = IconCache()
     private let cache = NSCache<NSString, NSImage>()
+    private static let specialFolderNames: Set<String> = [
+        "Applications", "Desktop", "Documents", "Downloads",
+        "Library", "Movies", "Music", "Pictures", "Public", "Sites", "Developer"
+    ]
 
     private init() {
         cache.countLimit = 1200
     }
 
     public func icon(for item: FileItem, size: CGFloat = 18) -> NSImage {
-        let key: NSString
+        let intSize = Int(size)
         if item.isBrowsableFolder {
-            key = "folder::\(Int(size))" as NSString
-        } else if !item.isPackage && !item.fileExtension.isEmpty {
-            key = "ext::\(item.fileExtension.lowercased())::\(Int(size))" as NSString
-        } else {
-            key = "path::\(item.url.path)::\(Int(size))" as NSString
+            if Self.hasCustomOrSystemFolderIcon(at: item.url) {
+                let key = "folder-path::\(item.url.path)::\(intSize)" as NSString
+                if let hit = cache.object(forKey: key) { return hit }
+                let raw = NSWorkspace.shared.icon(forFile: item.url.path)
+                return store(raw, size: size, forKey: key)
+            } else {
+                let key = "generic-folder::\(intSize)" as NSString
+                if let hit = cache.object(forKey: key) { return hit }
+                let raw = NSWorkspace.shared.icon(for: .folder)
+                return store(raw, size: size, forKey: key)
+            }
         }
 
-        if let hit = cache.object(forKey: key) {
-            return hit
+        if !item.isPackage && !item.fileExtension.isEmpty {
+            let ext = item.fileExtension.lowercased()
+            let key = "ext::\(ext)::\(intSize)" as NSString
+            if let hit = cache.object(forKey: key) { return hit }
+            let raw = UTType(filenameExtension: ext).map { NSWorkspace.shared.icon(for: $0) }
+                ?? NSWorkspace.shared.icon(forFile: item.url.path)
+            return store(raw, size: size, forKey: key)
         }
 
+        let key = "path::\(item.url.path)::\(intSize)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
         let raw = NSWorkspace.shared.icon(forFile: item.url.path)
+        return store(raw, size: size, forKey: key)
+    }
+
+    private func store(_ raw: NSImage, size: CGFloat, forKey key: NSString) -> NSImage {
         let copy = (raw.copy() as? NSImage) ?? raw
         copy.size = NSSize(width: size, height: size)
         cache.setObject(copy, forKey: key)
         return copy
+    }
+
+    /// 判断目录是否带有自定义图标（Icon\r、FinderInfo custom-icon 标志、macOS 26 图标 xattr）或属于系统特殊目录
+    private static func hasCustomOrSystemFolderIcon(at url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        if specialFolderNames.contains(url.lastPathComponent) {
+            return true
+        }
+        if FileManager.default.fileExists(atPath: path + "/Icon\r") {
+            return true
+        }
+        if getxattr(path, "com.apple.icon#S", nil, 0, 0, XATTR_NOFOLLOW) >= 0 {
+            return true
+        }
+        var finderInfo = [UInt8](repeating: 0, count: 32)
+        let len = getxattr(path, "com.apple.FinderInfo", &finderInfo, finderInfo.count, 0, XATTR_NOFOLLOW)
+        if len >= 10 {
+            // FinderInfo bytes 8..9 为大端 finderFlags，kHasCustomIcon = 0x0400
+            let flags = (UInt16(finderInfo[8]) << 8) | UInt16(finderInfo[9])
+            if (flags & 0x0400) != 0 {
+                return true
+            }
+        }
+        return false
     }
 }
 
