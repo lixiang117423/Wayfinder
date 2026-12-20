@@ -11,23 +11,38 @@ final class WayfinderAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let recoveredFinder = SystemIntegrationService.recoverFileViewerIfPreviousLaunchFailed()
+        let recoveredRenames = BatchRenameEngine.recoverPendingJournals()
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         flushPendingURLs()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
-            SystemIntegrationService.markLaunchCompleted()
-            if recoveredFinder, let store = self.store {
+        if recoveredFinder || recoveredRenames > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                guard let store = self.store else { return }
                 Task { @MainActor in
-                    store.showToast(
-                        store.t(
-                            "检测到上次启动异常，已自动将默认文件查看器安全恢复为系统访达",
-                            "Recovered default file viewer back to macOS Finder after previous launch failure"
-                        ),
-                        isError: true
-                    )
+                    if recoveredFinder {
+                        store.showToast(
+                            store.t(
+                                "检测到上次异常退出，已自动将默认文件查看器安全恢复为系统访达",
+                                "Recovered default file viewer back to macOS Finder after previous unclean exit"
+                            ),
+                            isError: true
+                        )
+                    } else if recoveredRenames > 0 {
+                        store.refreshAllPanes()
+                        store.showToast(
+                            store.t(
+                                "已从上次中断的批量重命名事务中自动恢复 \(recoveredRenames) 个文件",
+                                "Recovered \(recoveredRenames) file(s) from an interrupted batch rename"
+                            )
+                        )
+                    }
                 }
             }
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        SystemIntegrationService.markSessionCleanExit()
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
@@ -145,6 +160,7 @@ struct MainWorkspaceView: View {
                     store.saveSession()
                 } label: {
                     Image(systemName: "sidebar.left")
+                        .font(.system(size: 13.5, weight: .regular))
                 }
                 .help(store.t("显示 / 隐藏侧边栏 (Cmd+Opt+S)", "Toggle Sidebar (Cmd+Opt+S)"))
 
@@ -152,11 +168,14 @@ struct MainWorkspaceView: View {
                     store.toggleDualPane()
                 } label: {
                     Image(systemName: store.isDualPane ? "rectangle.split.2x1.fill" : "rectangle.split.2x1")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(store.isDualPane ? Color.accentColor : Color.primary)
                 }
                 .help(store.t("切换单栏 / 双栏模式 (Cmd+\\)", "Toggle Dual Pane (Cmd+\\)"))
             }
 
             ToolbarItemGroup(placement: .principal) {
+                // 组 1：视图（列表 / 图标 / 分组）
                 Picker(store.t("视图模式", "View Mode"), selection: Binding(
                     get: { store.activeTab.viewMode },
                     set: { store.activeTab.setViewMode($0) }
@@ -167,22 +186,8 @@ struct MainWorkspaceView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 74)
+                .frame(width: 72)
                 .help(store.t("切换列表 / 图标视图", "Switch Details List / Icon Grid View"))
-
-                // 一键展开 / 收起全部子目录（树形 Tree 视图单向互斥切换）
-                Button {
-                    store.toggleExpandAllTreeInActiveTab()
-                } label: {
-                    let isExpanded = store.activeTab.isExpandingTree || !store.activeTab.expandedFolderURLs.isEmpty
-                    Image(systemName: isExpanded ? "arrow.down.right.and.arrow.up.left" : "list.bullet.indent")
-                        .foregroundStyle(isExpanded ? Color.accentColor : Color.secondary)
-                }
-                .help(
-                    store.activeTab.expandedFolderURLs.isEmpty
-                        ? store.t("一键展开全部文件（树形视图，Cmd+Opt+E）", "Expand All Folders as Tree (Cmd+Opt+E)")
-                        : store.t("一键收起全部子目录 (Cmd+Opt+E)", "Collapse All Folders (Cmd+Opt+E)")
-                )
 
                 Menu {
                     ForEach(GroupKey.allCases, id: \.self) { key in
@@ -196,45 +201,103 @@ struct MainWorkspaceView: View {
                         }
                     }
                 } label: {
-                    Image(systemName: "square.stack.3d.up")
-                        .foregroundStyle(store.activeTab.groupKey == .none ? Color.secondary : Color.accentColor)
+                    toolbarToggleIcon(
+                        systemName: "square.stack.3d.up",
+                        isActive: store.activeTab.groupKey != .none
+                    )
                 }
                 .help(store.t("分组方式：\(L10n.groupTitle(store.activeTab.groupKey, lang: store.lang))", "Group By: \(L10n.groupTitle(store.activeTab.groupKey, lang: store.lang))"))
 
-                Button {
-                    store.activeTab.toggleFoldersFirst()
-                } label: {
-                    Image(systemName: "folder.badge.gearshape")
-                        .foregroundStyle(store.activeTab.sortConfig.foldersFirst ? Color.accentColor : Color.secondary)
-                }
-                .help(store.activeTab.sortConfig.foldersFirst
-                      ? store.t("文件夹置顶：已开启", "Folders on top: ON")
-                      : store.t("文件夹置顶：已关闭", "Folders on top: OFF"))
+                toolbarGroupSeparator
 
+                // 组 2：显示（隐藏文件明确开关态 + 低频显示选项收进 ⋯ 菜单）
                 Button {
                     store.activeTab.toggleHiddenFiles()
                 } label: {
-                    Image(systemName: store.activeTab.showHiddenFiles ? "eye" : "eye.slash")
-                        .foregroundStyle(store.activeTab.showHiddenFiles ? Color.accentColor : Color.secondary)
+                    toolbarToggleIcon(
+                        systemName: store.activeTab.showHiddenFiles ? "eye" : "eye.slash",
+                        isActive: store.activeTab.showHiddenFiles
+                    )
                 }
-                .help(store.t("显示 / 隐藏隐藏文件 (Cmd+Shift+.)", "Toggle Hidden Files (Cmd+Shift+.)"))
+                .help(
+                    store.activeTab.showHiddenFiles
+                        ? store.t("显示隐藏文件：已开启 (Cmd+Shift+.)", "Show Hidden Files: ON (Cmd+Shift+.)")
+                        : store.t("显示隐藏文件：已关闭 (Cmd+Shift+.)", "Show Hidden Files: OFF (Cmd+Shift+.)")
+                )
 
-                Button {
-                    store.activeTab.toggleCalculateFolderSizes()
+                Menu {
+                    Button {
+                        store.activeTab.toggleFoldersFirst()
+                    } label: {
+                        HStack {
+                            Text(store.t("文件夹置顶", "Keep Folders on Top"))
+                            if store.activeTab.sortConfig.foldersFirst { Image(systemName: "checkmark") }
+                        }
+                    }
+
+                    Button {
+                        store.activeTab.toggleCalculateFolderSizes()
+                    } label: {
+                        HStack {
+                            Text(store.t("自动计算文件夹大小", "Auto Calculate Folder Sizes"))
+                            if store.activeTab.calculateFolderSizes { Image(systemName: "checkmark") }
+                        }
+                    }
+
+                    Button {
+                        store.toggleExpandAllTreeInActiveTab()
+                    } label: {
+                        let isExpanded = store.activeTab.isExpandingTree || !store.activeTab.expandedFolderURLs.isEmpty
+                        Text(isExpanded ? store.t("一键收起子目录", "Collapse All Folders") : store.t("一键展开子目录", "Expand All Folders"))
+                    }
+
+                    Divider()
+
+                    Menu(store.t("列表行高", "Row Height")) {
+                        ForEach(ListRowDensity.allCases, id: \.self) { density in
+                            Button {
+                                store.preferences.listRowDensity = density
+                                store.savePreferences()
+                            } label: {
+                                HStack {
+                                    Text(L10n.listRowDensityTitle(density, lang: store.lang))
+                                    if store.preferences.listRowDensity == density { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        store.preferences.alwaysShowTabBar.toggle()
+                        store.savePreferences()
+                    } label: {
+                        HStack {
+                            Text(store.t("始终显示标签栏与路径", "Always Show Tab Bar & Path"))
+                            if store.preferences.alwaysShowTabBar { Image(systemName: "checkmark") }
+                        }
+                    }
+
+                    Divider()
+
+                    Button(store.t("自定义右键菜单顺序...", "Customize Context Menu...")) {
+                        store.isShowingContextMenuCustomizer = true
+                    }
                 } label: {
-                    Image(systemName: "internaldrive")
-                        .foregroundStyle(store.activeTab.calculateFolderSizes ? Color.accentColor : Color.secondary)
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 13.5, weight: .regular))
                 }
-                .help(store.activeTab.calculateFolderSizes
-                      ? store.t("自动计算文件夹大小：已开启", "Auto Folder Sizes: ON")
-                      : store.t("计算文件夹大小", "Calculate Folder Sizes"))
+                .help(store.t("更多视图与显示选项", "More View & Display Options"))
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
+                // 组 3：文件操作（新建 / 复制到对侧 / 移动到对侧）
+                let hasSelection = !store.activeTab.selectedIDs.isEmpty
+
                 Button {
                     store.isShowingNewFolderSheet = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 13.5, weight: .regular))
                 }
                 .help(store.t("新建文件夹 (Cmd+Shift+N)", "New Folder (Cmd+Shift+N)"))
 
@@ -243,43 +306,54 @@ struct MainWorkspaceView: View {
                         store.copySelectedToOtherPane()
                     } label: {
                         Image(systemName: "doc.on.doc")
+                            .font(.system(size: 13.5, weight: .regular))
+                            .opacity(hasSelection ? 1.0 : 0.4)
                     }
-                    .disabled(store.activeTab.selectedIDs.isEmpty)
+                    .disabled(!hasSelection)
                     .help(store.t("复制到对侧窗格 (F5)", "Copy Selected to Opposite Pane (F5)"))
 
                     Button {
                         store.moveSelectedToOtherPane()
                     } label: {
                         Image(systemName: "arrow.right.doc.on.clipboard")
+                            .font(.system(size: 13.5, weight: .regular))
+                            .opacity(hasSelection ? 1.0 : 0.4)
                     }
-                    .disabled(store.activeTab.selectedIDs.isEmpty)
+                    .disabled(!hasSelection)
                     .help(store.t("移动到对侧窗格 (F6)", "Move Selected to Opposite Pane (F6)"))
                 }
 
-                // 顶部工具栏隔空投送 (AirDrop) 按钮
+                toolbarGroupSeparator
+
+                // 组 4：工具（快速预览 / 隔空投送 AirDrop / 检视器）
+                Button {
+                    store.toggleQuickLook()
+                } label: {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .opacity(hasSelection ? 1.0 : 0.4)
+                }
+                .disabled(!hasSelection)
+                .help(store.t("快速预览 (空格)", "Quick Look (Space)"))
+
                 Button {
                     store.shareSelectedViaAirDrop()
                 } label: {
                     Image(systemName: "dot.radiowaves.left.and.right")
+                        .font(.system(size: 13.5, weight: .regular))
                 }
-                .help(store.activeTab.selectedIDs.isEmpty
-                      ? store.t("隔空投送 (AirDrop)：打开隔空投送窗口（选中文件后点击可直接发送）", "AirDrop: Open AirDrop (select files first to send directly)")
-                      : store.t("通过隔空投送 (AirDrop) 发送选中项", "Send selected items via AirDrop"))
-
-                Button {
-                    store.toggleQuickLook()
-                } label: {
-                    Image(systemName: "text.magnifyingglass")
-                }
-                .disabled(store.activeTab.selectedIDs.isEmpty)
-                .help(store.t("快速预览 (空格)", "Quick Look (Space)"))
+                .help(hasSelection
+                      ? store.t("通过隔空投送 (AirDrop) 发送选中项", "Send selected items via AirDrop")
+                      : store.t("隔空投送 (AirDrop)：打开隔空投送窗口（选中文件后点击可直接发送）", "AirDrop: Open AirDrop (select files first to send directly)"))
 
                 Button {
                     store.showInspector.toggle()
                     store.saveSession()
                 } label: {
-                    Image(systemName: store.showInspector ? "sidebar.right" : "info.circle")
-                        .foregroundStyle(store.showInspector ? Color.accentColor : Color.secondary)
+                    toolbarToggleIcon(
+                        systemName: "sidebar.right",
+                        isActive: store.showInspector
+                    )
                 }
                 .help(store.t("显示 / 隐藏右侧检视面板 (Cmd+I)", "Toggle Preview Inspector (Cmd+I)"))
             }
@@ -324,6 +398,10 @@ struct MainWorkspaceView: View {
                 onCancel: { store.isShowingNewFolderSheet = false }
             )
         }
+        .sheet(isPresented: $store.isShowingContextMenuCustomizer) {
+            ContextMenuOrderEditorView(store: store, showCloseButton: true)
+                .frame(width: 540, height: 560)
+        }
         .onAppear {
             QuickLookCoordinator.shared.attach(store: store)
             keyboardMonitor.start(store: store)
@@ -331,6 +409,24 @@ struct MainWorkspaceView: View {
         .onDisappear {
             keyboardMonitor.stop()
         }
+    }
+
+    private var toolbarGroupSeparator: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.14))
+            .frame(width: 1, height: 15)
+            .padding(.horizontal, 2)
+    }
+
+    private func toolbarToggleIcon(systemName: String, isActive: Bool) -> some View {
+        Image(systemName: systemName)
+            .font(.system(size: 13.5, weight: .regular))
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+            .frame(width: 26, height: 22)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(isActive ? Color.accentColor.opacity(0.15) : Color.clear)
+            )
     }
 
     private func toastOverlay(_ toast: ToastMessage) -> some View {

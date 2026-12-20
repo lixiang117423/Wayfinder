@@ -109,8 +109,17 @@ public struct PathBarView: View {
         return crumbs
     }
 
+    private static let regularFont = NSFont.systemFont(ofSize: 12, weight: .regular)
+    private static let semiboldFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+
+    private func measureCrumbWidth(_ crumb: Crumb, isLast: Bool) -> Double {
+        let font = isLast ? Self.semiboldFont : Self.regularFont
+        let textWidth = ceil((crumb.title as NSString).size(withAttributes: [.font: font]).width)
+        return Double(textWidth) + 12.0
+    }
+
     public var body: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             if isEditing {
                 HStack(spacing: 6) {
                     Image(systemName: "folder")
@@ -146,33 +155,73 @@ public struct PathBarView: View {
                         .stroke(Color.accentColor, lineWidth: 1.5)
                 )
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 1) {
-                            ForEach(Array(breadcrumbs.enumerated()), id: \.element.id) { index, crumb in
-                                BreadcrumbSegmentView(
-                                    title: crumb.title,
-                                    url: crumb.url,
-                                    isLast: index == breadcrumbs.count - 1,
-                                    tab: tab,
-                                    store: store
-                                )
-                                .id(crumb.id)
+                GeometryReader { geo in
+                    let crumbs = breadcrumbs
+                    let available = max(44.0, Double(geo.size.width) - 18.0)
+                    let lastID = crumbs.last?.id
+                    let split = SystemIntegrationService.visibleBreadcrumbSegments(
+                        crumbs,
+                        maxWidth: available,
+                        ellipsisWidth: 26.0,
+                        separatorWidth: 14.0,
+                        measure: { crumb in
+                            measureCrumbWidth(crumb, isLast: crumb.id == lastID)
+                        }
+                    )
 
-                                if index < breadcrumbs.count - 1 {
-                                    SubfolderMenuChevron(parentURL: crumb.url, tab: tab, store: store)
+                    HStack(spacing: 1) {
+                        if !split.hidden.isEmpty {
+                            Menu {
+                                ForEach(split.hidden) { hiddenCrumb in
+                                    Button {
+                                        QuickLookCoordinator.shared.claimFocus()
+                                        tab.navigate(to: hiddenCrumb.url)
+                                    } label: {
+                                        Label(hiddenCrumb.title, systemImage: "folder")
+                                    }
                                 }
+                            } label: {
+                                Text("…")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 20, minHeight: 18)
+                                    .padding(.horizontal, 3)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                            .fill(Color.primary.opacity(0.05))
+                                    )
                             }
-                            Spacer(minLength: 20)
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help(store.t("显示被折叠的上级目录", "Show collapsed parent folders"))
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 12, height: 16)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3.5)
-                    }
-                    .onChange(of: tab.currentURL) { _, _ in
-                        if let last = breadcrumbs.last {
-                            proxy.scrollTo(last.id, anchor: .trailing)
+
+                        ForEach(Array(split.shown.enumerated()), id: \.element.id) { index, crumb in
+                            let isLast = (index == split.shown.count - 1)
+                            BreadcrumbSegmentView(
+                                title: crumb.title,
+                                url: crumb.url,
+                                isLast: isLast,
+                                allowMiddleTruncation: isLast && split.shown.count == 1,
+                                tab: tab,
+                                store: store
+                            )
+
+                            if !isLast {
+                                SubfolderMenuChevron(parentURL: crumb.url, tab: tab, store: store)
+                            }
                         }
+
+                        Spacer(minLength: 4)
                     }
+                    .padding(.horizontal, 9)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
                 }
                 .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
                 .background(
@@ -186,7 +235,23 @@ public struct PathBarView: View {
                 .help(store.t("单击空白处或按 Cmd+L 编辑路径（支持 Tab 补全）", "Click empty area or press Cmd+L to edit path (Tab to autocomplete)"))
             }
 
-            HStack(spacing: 2) {
+            HStack(spacing: 1) {
+                let isPinned = store.isPinnedFavorite(tab.currentURL)
+                Button {
+                    store.togglePinFavorite(tab.currentURL)
+                } label: {
+                    Image(systemName: isPinned ? "star.fill" : "star")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(isPinned ? Color.accentColor : Color.secondary)
+                        .chromeHoverCircle(size: 24)
+                }
+                .buttonStyle(.plain)
+                .help(
+                    isPinned
+                        ? store.t("已固定到快速访问（点击取消固定）", "Pinned to Quick Access (click to unpin)")
+                        : store.t("固定当前目录到快速访问", "Pin current folder to Quick Access")
+                )
+
                 Menu {
                     if store.pathHistory.isEmpty {
                         Text(store.t("暂无历史路径", "No history yet"))
@@ -199,22 +264,22 @@ public struct PathBarView: View {
                     }
                 } label: {
                     Image(systemName: "clock.arrow.circlepath")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(.secondary)
-                        .chromeHoverCircle(size: 26)
+                        .chromeHoverCircle(size: 24)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .frame(width: 26, height: 26)
+                .frame(width: 24, height: 24)
                 .help(store.t("历史路径", "Recent Path History"))
 
                 Button {
                     store.copyPath(tab.currentURL)
                 } label: {
                     Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(.secondary)
-                        .chromeHoverCircle(size: 26)
+                        .chromeHoverCircle(size: 24)
                 }
                 .buttonStyle(.plain)
                 .help(store.t("复制当前目录路径", "Copy current folder path"))
@@ -223,9 +288,9 @@ public struct PathBarView: View {
                     store.openInTerminal(tab.currentURL)
                 } label: {
                     Image(systemName: "terminal")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(.secondary)
-                        .chromeHoverCircle(size: 26)
+                        .chromeHoverCircle(size: 24)
                 }
                 .buttonStyle(.plain)
                 .help(store.t("在 \(store.preferences.preferredTerminalApp) 中打开", "Open in \(store.preferences.preferredTerminalApp)"))
@@ -276,6 +341,7 @@ private struct BreadcrumbSegmentView: View {
     let title: String
     let url: URL
     let isLast: Bool
+    let allowMiddleTruncation: Bool
     @ObservedObject var tab: TabState
     @ObservedObject var store: WorkspaceStore
 
@@ -289,6 +355,9 @@ private struct BreadcrumbSegmentView: View {
             Text(title)
                 .font(.system(size: 12, weight: isLast ? .semibold : .regular))
                 .foregroundStyle(isDropTargeted ? Color.white : (isLast ? .primary : .secondary))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: !allowMiddleTruncation, vertical: false)
                 .padding(.horizontal, 5)
                 .padding(.vertical, 2)
                 .background(
@@ -301,6 +370,7 @@ private struct BreadcrumbSegmentView: View {
                 )
         }
         .buttonStyle(.plain)
+        .layoutPriority(isLast ? 1 : 0)
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty else { return false }
             let isOption = NSEvent.modifierFlags.contains(.option)

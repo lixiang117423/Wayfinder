@@ -153,6 +153,33 @@ public struct FileItem: Identifiable, Hashable, Sendable {
         self.tags = tags
         self.relativeSubpath = relativeSubpath
     }
+
+    /// 返回替换为新 FileID 的副本（用于同目录硬链接或合成 inode 冲突消歧）
+    public func withID(_ newID: FileID) -> FileItem {
+        FileItem(
+            id: newID,
+            url: url,
+            name: name,
+            kind: kind,
+            isDirectory: isDirectory,
+            isPackage: isPackage,
+            isHidden: isHidden,
+            isSymbolicLink: isSymbolicLink,
+            isReadable: isReadable,
+            isCloudPlaceholder: isCloudPlaceholder,
+            symlinkTarget: symlinkTarget,
+            fileSize: fileSize,
+            creationDate: creationDate,
+            modificationDate: modificationDate,
+            accessDate: accessDate,
+            typeDescription: typeDescription,
+            contentTypeIdentifier: contentTypeIdentifier,
+            fileExtension: fileExtension,
+            posixPermissions: posixPermissions,
+            tags: tags,
+            relativeSubpath: relativeSubpath
+        )
+    }
 }
 
 /// 列表排序字段
@@ -383,9 +410,10 @@ public struct FileConflict: Identifiable, Sendable {
 public enum ReversibleAction: Sendable {
     case rename(oldURL: URL, newURL: URL)
     case batchRename(pairs: [(oldURL: URL, newURL: URL)])
-    case move(pairs: [(fromURL: URL, toURL: URL)])
-    case copy(createdURLs: [URL])
+    case move(pairs: [(fromURL: URL, toURL: URL)], replaced: [(originalURL: URL, trashedURL: URL)] = [])
+    case copy(createdURLs: [URL], replaced: [(originalURL: URL, trashedURL: URL)] = [])
     case trash(pairs: [(originalURL: URL, trashedURL: URL)])
+    case restoreFromTrash(pairs: [(originalURL: URL, trashedURL: URL)])
     case create(createdURL: URL)
 
     public var displayTitle: String {
@@ -394,15 +422,59 @@ public enum ReversibleAction: Sendable {
             return "Rename \"\(newURL.lastPathComponent)\""
         case .batchRename(let pairs):
             return "Batch Rename \(pairs.count) Items"
-        case .move(let pairs):
+        case .move(let pairs, _):
             return "Move \(pairs.count) Item\(pairs.count == 1 ? "" : "s")"
-        case .copy(let urls):
+        case .copy(let urls, _):
             return "Copy \(urls.count) Item\(urls.count == 1 ? "" : "s")"
         case .trash(let pairs):
             return "Move \(pairs.count) Item\(pairs.count == 1 ? "" : "s") to Trash"
+        case .restoreFromTrash(let pairs):
+            return "Restore \(pairs.count) Item\(pairs.count == 1 ? "" : "s") from Trash"
         case .create(let url):
             return "Create \"\(url.lastPathComponent)\""
         }
+    }
+}
+
+/// 批量操作部分结果：即使部分项失败，仍保留全部已成功项供撤销栈与 UI 反馈使用
+public struct BatchOperationResult<T: Sendable>: Sendable {
+    public let succeeded: [T]
+    public let failed: [FailedTransferItem]
+
+    public init(succeeded: [T], failed: [FailedTransferItem]) {
+        self.succeeded = succeeded
+        self.failed = failed
+    }
+}
+
+/// 单项复制/移动详细结果（附带替换时被移入废纸篓的旧项映射，便于撤销完整还原）
+public struct SingleTransferResult: Sendable {
+    public let destinationURL: URL?
+    public let replacedTrashedPair: (originalURL: URL, trashedURL: URL)?
+
+    public init(destinationURL: URL?, replacedTrashedPair: (originalURL: URL, trashedURL: URL)? = nil) {
+        self.destinationURL = destinationURL
+        self.replacedTrashedPair = replacedTrashedPair
+    }
+}
+
+/// 线程安全的取消标记（用于向 Task.detached 与 C 回调传播取消信号）
+public final class AtomicCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    public init() {}
+
+    public func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    public var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
     }
 }
 
@@ -631,11 +703,130 @@ public struct TreeExpansionSnapshot: Sendable {
 }
 
 /// 用户偏好配置
+/// 列表行高密度档位
+public enum ListRowDensity: String, Codable, CaseIterable, Sendable {
+    case compact
+    case standard
+    case comfortable
+
+    public var verticalPadding: Double {
+        switch self {
+        case .compact: return 2.5
+        case .standard: return 4.5
+        case .comfortable: return 6.5
+        }
+    }
+
+    public var fontSize: Double {
+        switch self {
+        case .compact: return 12.0
+        case .standard: return 12.5
+        case .comfortable: return 13.0
+        }
+    }
+
+    public var secondaryFontSize: Double {
+        switch self {
+        case .compact: return 11.0
+        case .standard: return 11.5
+        case .comfortable: return 12.0
+        }
+    }
+
+    public var iconSize: Double {
+        switch self {
+        case .compact: return 15.0
+        case .standard: return 17.0
+        case .comfortable: return 18.0
+        }
+    }
+}
+
+/// 文件右键菜单可自定义顺序的操作项（压缩与解压均为一级直达项，无二级子菜单）
+public enum FileContextMenuAction: String, Codable, CaseIterable, Identifiable, Sendable {
+    case copyPath
+    case moveToTrash
+    case open
+    case jumpToContainingFolder
+    case toggleExpandFolder
+    case openInNewTab
+    case openInOppositePane
+    case openInEditor
+    case quickLook
+    case airDrop
+    case cut
+    case copy
+    case paste
+    case copyToOppositePane
+    case moveToOppositePane
+    case rename
+    case batchRename
+    case duplicate
+    case createSymlink
+    case compress
+    case extractArchive
+    case tags
+    case calculateFolderSize
+    case pinToQuickAccess
+    case morePathFormats
+    case openInTerminal
+    case revealInFinder
+
+    public var id: String { rawValue }
+
+    public static let defaultOrder: [FileContextMenuAction] = allCases
+
+    /// 归一化顺序：去重并自动补全未来新增项，确保配置永不缺项
+    public static func normalizedOrder(_ raw: [FileContextMenuAction]) -> [FileContextMenuAction] {
+        var result: [FileContextMenuAction] = []
+        var seen: Set<FileContextMenuAction> = []
+        for action in raw where seen.insert(action).inserted {
+            result.append(action)
+        }
+        for action in defaultOrder where seen.insert(action).inserted {
+            result.append(action)
+        }
+        return result
+    }
+
+    /// 按自定义顺序与当前条目上下文过滤出实际展示的右键菜单项
+    public static func visibleActions(
+        for item: FileItem,
+        isDualPane: Bool,
+        hasClipboard: Bool,
+        selectedCount: Int,
+        isArchive: Bool,
+        order: [FileContextMenuAction],
+        hidden: Set<FileContextMenuAction> = []
+    ) -> [FileContextMenuAction] {
+        normalizedOrder(order).filter { action in
+            if hidden.contains(action) { return false }
+            switch action {
+            case .jumpToContainingFolder:
+                return item.relativeSubpath != nil
+            case .toggleExpandFolder, .openInNewTab, .openInOppositePane, .calculateFolderSize, .pinToQuickAccess:
+                return item.isBrowsableFolder
+            case .paste:
+                return hasClipboard
+            case .copyToOppositePane, .moveToOppositePane:
+                return isDualPane
+            case .batchRename:
+                return selectedCount >= 2
+            case .extractArchive:
+                return isArchive
+            default:
+                return true
+            }
+        }
+    }
+}
+
 public struct AppPreferences: Codable, Equatable, Sendable {
     public var language: AppLanguage = .zhHans
     public var appearanceStyle: AppAppearanceStyle = .liquidGlass
     public var returnKeyBehavior: ReturnKeyBehavior = .rename
     public var doubleClickEmptyGoesUp: Bool = true
+    public var focusFollowsMouse: Bool = true
     public var extractArchivesOnDoubleClick: Bool = true
     public var showFileExtensions: Bool = true
     public var rememberSessionOnRestart: Bool = true
@@ -643,6 +834,10 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var preferredEditorApp: String = "Visual Studio Code"
     public var defaultFoldersFirst: Bool = true
     public var lockRightPaneToDownloads: Bool = true
+    public var alwaysShowTabBar: Bool = false
+    public var listRowDensity: ListRowDensity = .standard
+    public var contextMenuOrder: [FileContextMenuAction] = FileContextMenuAction.defaultOrder
+    public var hiddenContextMenuActions: [FileContextMenuAction] = []
     public var crossVolumeVerification: CrossVolumeVerificationMode = .standard
     public var showSidebarRecentFolders: Bool = false
     public var showSidebarLocations: Bool = false
@@ -657,6 +852,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.appearanceStyle = try c.decodeIfPresent(AppAppearanceStyle.self, forKey: .appearanceStyle) ?? .liquidGlass
         self.returnKeyBehavior = try c.decodeIfPresent(ReturnKeyBehavior.self, forKey: .returnKeyBehavior) ?? .rename
         self.doubleClickEmptyGoesUp = try c.decodeIfPresent(Bool.self, forKey: .doubleClickEmptyGoesUp) ?? true
+        self.focusFollowsMouse = try c.decodeIfPresent(Bool.self, forKey: .focusFollowsMouse) ?? true
         self.extractArchivesOnDoubleClick = try c.decodeIfPresent(Bool.self, forKey: .extractArchivesOnDoubleClick) ?? true
         self.showFileExtensions = try c.decodeIfPresent(Bool.self, forKey: .showFileExtensions) ?? true
         self.rememberSessionOnRestart = try c.decodeIfPresent(Bool.self, forKey: .rememberSessionOnRestart) ?? true
@@ -664,6 +860,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.preferredEditorApp = try c.decodeIfPresent(String.self, forKey: .preferredEditorApp) ?? "Visual Studio Code"
         self.defaultFoldersFirst = try c.decodeIfPresent(Bool.self, forKey: .defaultFoldersFirst) ?? true
         self.lockRightPaneToDownloads = try c.decodeIfPresent(Bool.self, forKey: .lockRightPaneToDownloads) ?? true
+        self.alwaysShowTabBar = try c.decodeIfPresent(Bool.self, forKey: .alwaysShowTabBar) ?? false
+        self.listRowDensity = try c.decodeIfPresent(ListRowDensity.self, forKey: .listRowDensity) ?? .standard
+        let decodedOrder = try c.decodeIfPresent([FileContextMenuAction].self, forKey: .contextMenuOrder) ?? FileContextMenuAction.defaultOrder
+        self.contextMenuOrder = FileContextMenuAction.normalizedOrder(decodedOrder)
+        self.hiddenContextMenuActions = try c.decodeIfPresent([FileContextMenuAction].self, forKey: .hiddenContextMenuActions) ?? []
         self.crossVolumeVerification = try c.decodeIfPresent(CrossVolumeVerificationMode.self, forKey: .crossVolumeVerification) ?? .standard
         self.showSidebarRecentFolders = try c.decodeIfPresent(Bool.self, forKey: .showSidebarRecentFolders) ?? false
         self.showSidebarLocations = try c.decodeIfPresent(Bool.self, forKey: .showSidebarLocations) ?? false

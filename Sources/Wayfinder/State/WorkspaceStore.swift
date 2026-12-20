@@ -252,6 +252,7 @@ public final class TabState: ObservableObject, Identifiable {
     @Published public var folderSizes: [URL: FolderSizeResult] = [:] {
         didSet { rebuildDerivedStateIfNeeded() }
     }
+    @Published public var calculatingFolderURLs: Set<URL> = []
     @Published public var expandedFolderURLs: Set<URL> = []
     @Published public var expandedChildrenCache: [URL: [FileItem]] = [:]
     @Published public var isExpandingTree: Bool = false
@@ -882,12 +883,15 @@ public final class TabState: ObservableObject, Identifiable {
             scheduleFolderSizeCalculation()
         } else {
             sizeCalculationTask?.cancel()
+            calculatingFolderURLs.removeAll()
         }
     }
 
     public func calculateSingleFolderSize(for item: FileItem) {
         guard item.isBrowsableFolder else { return }
+        calculatingFolderURLs.insert(item.url)
         Task {
+            defer { calculatingFolderURLs.remove(item.url) }
             let result = await sizeCalculator.calculateSize(
                 for: item.url,
                 modificationDate: item.modificationDate
@@ -946,10 +950,12 @@ public final class TabState: ObservableObject, Identifiable {
 
     private func scheduleFolderSizeCalculation() {
         sizeCalculationTask?.cancel()
+        calculatingFolderURLs.removeAll()
         let folders = items.filter(\.isBrowsableFolder)
         guard !folders.isEmpty else { return }
 
         sizeCalculationTask = Task {
+            defer { calculatingFolderURLs.removeAll() }
             for folder in folders {
                 if Task.isCancelled { break }
                 if let cached = await sizeCalculator.cachedSize(
@@ -959,10 +965,12 @@ public final class TabState: ObservableObject, Identifiable {
                     folderSizes[folder.url] = cached
                     continue
                 }
+                calculatingFolderURLs.insert(folder.url)
                 let result = await sizeCalculator.calculateSize(
                     for: folder.url,
                     modificationDate: folder.modificationDate
                 )
+                calculatingFolderURLs.remove(folder.url)
                 if Task.isCancelled { break }
                 folderSizes[folder.url] = result
             }
@@ -1102,6 +1110,7 @@ public final class WorkspaceStore: ObservableObject {
     @Published public var batchRenameItems: [FileItem]? = nil
     @Published public var pendingConflict: PendingConflictContext? = nil
     @Published public var isShowingNewFolderSheet: Bool = false
+    @Published public var isShowingContextMenuCustomizer: Bool = false
     @Published public var isShowingTaskPopover: Bool = false
     @Published public var focusPathBarTrigger: UUID? = nil
     @Published public var focusSearchBarTrigger: UUID? = nil
@@ -1128,7 +1137,26 @@ public final class WorkspaceStore: ObservableObject {
     private var typeAheadBuffer: String = ""
     private var typeAheadResetTask: Task<Void, Never>?
     private var activeTransferTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeTransferCancelFlags: [UUID: AtomicCancelFlag] = [:]
     private var cancelledTaskIDs: Set<UUID> = []
+
+    /// 集中管理一次批量传输作业的运行状态，取代多参数递归回调
+    private struct TransferBatchState {
+        let taskID: UUID
+        let sources: [URL]
+        var index: Int = 0
+        let destination: URL
+        let isMove: Bool
+        var applyAllPolicy: ConflictResolution? = nil
+        var movedPairs: [(fromURL: URL, toURL: URL)] = []
+        var copiedURLs: [URL] = []
+        var replacedPairs: [(originalURL: URL, trashedURL: URL)] = []
+        var failedItems: [FailedTransferItem] = []
+        var transferredBytes: Int64 = 0
+        let startedAt: Date = Date()
+        let clearClipboardOnFinish: Bool
+        let cancelFlag: AtomicCancelFlag
+    }
 
     private let customFavoritesKey = "wayfinder.customFavorites.v1"
     private let orderedFavoritesKey = "wayfinder.favorites.v2"
@@ -1410,6 +1438,26 @@ public final class WorkspaceStore: ObservableObject {
         }
     }
 
+    /// 双栏模式鼠标跟随激活窗格（拖拽中、输入框编辑中、弹窗打开中或应用未激活时不抢焦点）
+    public func activatePaneOnHover(_ side: PaneSide) {
+        guard isDualPane,
+              preferences.focusFollowsMouse,
+              activePaneSide != side,
+              NSApp.isActive,
+              let keyWindow = NSApp.keyWindow,
+              NSEvent.pressedMouseButtons == 0,
+              !(keyWindow.firstResponder is NSTextView),
+              renameTarget == nil,
+              renameFavoriteTarget == nil,
+              batchRenameItems == nil,
+              pendingConflict == nil,
+              !isShowingNewFolderSheet,
+              !isShowingContextMenuCustomizer else {
+            return
+        }
+        activatePane(side)
+    }
+
     public func switchActivePane() {
         if !isDualPane {
             isDualPane = true
@@ -1441,6 +1489,9 @@ public final class WorkspaceStore: ObservableObject {
     }
 
     public func refreshAllPanes() {
+        Task {
+            await sizeCalculator.invalidateAll()
+        }
         leftPane.activeTab.reload(preservingSelection: true)
         rightPane.activeTab.reload(preservingSelection: true)
         refreshVolumes()
@@ -1741,7 +1792,7 @@ public final class WorkspaceStore: ObservableObject {
         targetPane.activeTab.select(urls: [item.url])
     }
 
-    /// 带冲突交互弹窗、异步后台执行、实时速率、可取消、失败清单与一键重试的统一复制/移动管线
+    /// 带冲突交互弹窗、异步后台执行、实时速率、单文件字节级取消、替换完整撤销与一键重试的统一复制/移动管线
     private func transferItems(
         _ sourceURLs: [URL],
         to destination: URL,
@@ -1749,6 +1800,9 @@ public final class WorkspaceStore: ObservableObject {
         clearClipboardOnFinish: Bool
     ) {
         let taskID = UUID()
+        let cancelFlag = AtomicCancelFlag()
+        activeTransferCancelFlags[taskID] = cancelFlag
+
         let actionWord = isMove ? t("移动", "Move") : t("复制", "Copy")
         addTask(FileTaskRecord(
             id: taskID,
@@ -1760,146 +1814,89 @@ public final class WorkspaceStore: ObservableObject {
             isMove: isMove
         ))
 
-        processTransferQueue(
+        let batch = TransferBatchState(
+            taskID: taskID,
             sources: sourceURLs,
-            index: 0,
             destination: destination,
             isMove: isMove,
-            applyAllPolicy: nil,
-            movedPairs: [],
-            copiedURLs: [],
-            failedItems: [],
-            transferredBytes: 0,
-            startedAt: Date(),
-            taskID: taskID,
-            clearClipboardOnFinish: clearClipboardOnFinish
+            clearClipboardOnFinish: clearClipboardOnFinish,
+            cancelFlag: cancelFlag
         )
+        processTransferBatch(batch)
     }
 
-    private func processTransferQueue(
-        sources: [URL],
-        index: Int,
-        destination: URL,
-        isMove: Bool,
-        applyAllPolicy: ConflictResolution?,
-        movedPairs: [(fromURL: URL, toURL: URL)],
-        copiedURLs: [URL],
-        failedItems: [FailedTransferItem],
-        transferredBytes: Int64,
-        startedAt: Date,
-        taskID: UUID,
-        clearClipboardOnFinish: Bool
-    ) {
-        if cancelledTaskIDs.contains(taskID) {
-            finishTransferBatch(
-                taskID: taskID,
-                destination: destination,
-                isMove: isMove,
-                moved: movedPairs,
-                copied: copiedURLs,
-                failed: failedItems,
-                wasCancelled: true,
-                clearClipboardOnFinish: false
-            )
+    private func processTransferBatch(_ batch: TransferBatchState) {
+        if cancelledTaskIDs.contains(batch.taskID) || batch.cancelFlag.isCancelled {
+            finishTransferBatch(batch, wasCancelled: true)
             return
         }
 
-        guard index < sources.count else {
-            finishTransferBatch(
-                taskID: taskID,
-                destination: destination,
-                isMove: isMove,
-                moved: movedPairs,
-                copied: copiedURLs,
-                failed: failedItems,
-                wasCancelled: false,
-                clearClipboardOnFinish: clearClipboardOnFinish
-            )
+        guard batch.index < batch.sources.count else {
+            finishTransferBatch(batch, wasCancelled: false)
             return
         }
 
-        let src = sources[index]
-        if applyAllPolicy == nil,
-           let conflict = service.detectConflict(source: src, destinationDirectory: destination, isMove: isMove) {
-            let remaining = sources.count - index - 1
+        let src = batch.sources[batch.index]
+        if batch.applyAllPolicy == nil,
+           let conflict = service.detectConflict(source: src, destinationDirectory: batch.destination, isMove: batch.isMove) {
+            let remaining = batch.sources.count - batch.index - 1
             pendingConflict = PendingConflictContext(
                 conflict: conflict,
                 remainingCount: remaining,
                 onResolve: { [weak self] resolution, applyToAll in
                     guard let self else { return }
                     self.pendingConflict = nil
-                    self.runAsyncSingleTransfer(
-                        sources: sources,
-                        index: index,
-                        destination: destination,
-                        isMove: isMove,
-                        resolution: resolution,
-                        nextApplyAllPolicy: applyToAll ? resolution : nil,
-                        movedPairs: movedPairs,
-                        copiedURLs: copiedURLs,
-                        failedItems: failedItems,
-                        transferredBytes: transferredBytes,
-                        startedAt: startedAt,
-                        taskID: taskID,
-                        clearClipboardOnFinish: clearClipboardOnFinish
-                    )
+                    var nextBatch = batch
+                    if applyToAll {
+                        nextBatch.applyAllPolicy = resolution
+                    }
+                    self.runAsyncSingleTransfer(batch: nextBatch, resolution: resolution)
                 }
             )
             return
         }
 
-        let policy = applyAllPolicy ?? .keepBoth
-        runAsyncSingleTransfer(
-            sources: sources,
-            index: index,
-            destination: destination,
-            isMove: isMove,
-            resolution: policy,
-            nextApplyAllPolicy: applyAllPolicy,
-            movedPairs: movedPairs,
-            copiedURLs: copiedURLs,
-            failedItems: failedItems,
-            transferredBytes: transferredBytes,
-            startedAt: startedAt,
-            taskID: taskID,
-            clearClipboardOnFinish: clearClipboardOnFinish
-        )
+        let policy = batch.applyAllPolicy ?? .keepBoth
+        runAsyncSingleTransfer(batch: batch, resolution: policy)
     }
 
     private func runAsyncSingleTransfer(
-        sources: [URL],
-        index: Int,
-        destination: URL,
-        isMove: Bool,
-        resolution: ConflictResolution,
-        nextApplyAllPolicy: ConflictResolution?,
-        movedPairs: [(fromURL: URL, toURL: URL)],
-        copiedURLs: [URL],
-        failedItems: [FailedTransferItem],
-        transferredBytes: Int64,
-        startedAt: Date,
-        taskID: UUID,
-        clearClipboardOnFinish: Bool
+        batch: TransferBatchState,
+        resolution: ConflictResolution
     ) {
-        let src = sources[index]
+        let src = batch.sources[batch.index]
         let svc = service
         let verifyMode = preferences.crossVolumeVerification
         let estimatedBytes = Int64((try? src.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        let cancelFlag = batch.cancelFlag
+        let destination = batch.destination
+        let isMove = batch.isMove
 
         updateTaskProgress(
-            id: taskID,
-            progress: Double(index) / Double(max(1, sources.count)),
+            id: batch.taskID,
+            progress: Double(batch.index) / Double(max(1, batch.sources.count)),
             detail: src.lastPathComponent,
             speedText: nil
         )
 
-        let worker = Task.detached(priority: .userInitiated) { () -> Result<URL?, Error> in
+        let worker = Task.detached(priority: .userInitiated) { () -> Result<SingleTransferResult, Error> in
             do {
                 if isMove {
-                    let result = try svc.moveItem(src, to: destination, resolution: resolution, verificationMode: verifyMode)
+                    let result = try svc.moveItemWithMetadata(
+                        src,
+                        to: destination,
+                        resolution: resolution,
+                        verificationMode: verifyMode,
+                        cancelFlag: cancelFlag
+                    )
                     return .success(result)
                 } else {
-                    let result = try svc.copyItem(src, to: destination, resolution: resolution)
+                    let result = try svc.copyItemWithMetadata(
+                        src,
+                        to: destination,
+                        resolution: resolution,
+                        cancelFlag: cancelFlag
+                    )
                     return .success(result)
                 }
             } catch {
@@ -1907,92 +1904,77 @@ public final class WorkspaceStore: ObservableObject {
             }
         }
 
-        activeTransferTasks[taskID] = Task { @MainActor [weak self] in
+        activeTransferTasks[batch.taskID] = Task { @MainActor [weak self] in
             let outcome = await worker.value
             guard let self else { return }
-            self.activeTransferTasks.removeValue(forKey: taskID)
+            self.activeTransferTasks.removeValue(forKey: batch.taskID)
 
-            var moved = movedPairs
-            var copied = copiedURLs
-            var failed = failedItems
-            var bytes = transferredBytes
-
+            var nextBatch = batch
             switch outcome {
-            case .success(let maybeURL):
-                bytes += estimatedBytes
-                if let url = maybeURL {
+            case .success(let transferResult):
+                nextBatch.transferredBytes += estimatedBytes
+                if let replaced = transferResult.replacedTrashedPair {
+                    nextBatch.replacedPairs.append(replaced)
+                }
+                if let url = transferResult.destinationURL {
                     if isMove {
                         if url != src.standardizedFileURL {
-                            moved.append((fromURL: src.standardizedFileURL, toURL: url))
+                            nextBatch.movedPairs.append((fromURL: src.standardizedFileURL, toURL: url))
                         }
                     } else {
-                        copied.append(url)
+                        nextBatch.copiedURLs.append(url)
                     }
                 }
             case .failure(let error):
-                failed.append(FailedTransferItem(sourceURL: src, reason: error.localizedDescription))
+                if error is CancellationError || cancelFlag.isCancelled {
+                    self.finishTransferBatch(nextBatch, wasCancelled: true)
+                    return
+                }
+                nextBatch.failedItems.append(FailedTransferItem(sourceURL: src, reason: error.localizedDescription))
             }
 
-            let elapsed = max(0.05, Date().timeIntervalSince(startedAt))
-            let speedStr: String? = bytes > 0 ? "\(ByteFormatters.format(Int64(Double(bytes) / elapsed)))/s" : nil
+            let elapsed = max(0.05, Date().timeIntervalSince(nextBatch.startedAt))
+            let speedStr: String? = nextBatch.transferredBytes > 0
+                ? "\(ByteFormatters.format(Int64(Double(nextBatch.transferredBytes) / elapsed)))/s"
+                : nil
             self.updateTaskProgress(
-                id: taskID,
-                progress: Double(index + 1) / Double(max(1, sources.count)),
+                id: nextBatch.taskID,
+                progress: Double(nextBatch.index + 1) / Double(max(1, nextBatch.sources.count)),
                 detail: src.lastPathComponent,
                 speedText: speedStr
             )
 
-            self.processTransferQueue(
-                sources: sources,
-                index: index + 1,
-                destination: destination,
-                isMove: isMove,
-                applyAllPolicy: nextApplyAllPolicy,
-                movedPairs: moved,
-                copiedURLs: copied,
-                failedItems: failed,
-                transferredBytes: bytes,
-                startedAt: startedAt,
-                taskID: taskID,
-                clearClipboardOnFinish: clearClipboardOnFinish
-            )
+            nextBatch.index += 1
+            self.processTransferBatch(nextBatch)
         }
     }
 
-    private func finishTransferBatch(
-        taskID: UUID,
-        destination: URL,
-        isMove: Bool,
-        moved: [(fromURL: URL, toURL: URL)],
-        copied: [URL],
-        failed: [FailedTransferItem],
-        wasCancelled: Bool,
-        clearClipboardOnFinish: Bool
-    ) {
-        cancelledTaskIDs.remove(taskID)
-        activeTransferTasks.removeValue(forKey: taskID)
+    private func finishTransferBatch(_ batch: TransferBatchState, wasCancelled: Bool) {
+        cancelledTaskIDs.remove(batch.taskID)
+        activeTransferTasks.removeValue(forKey: batch.taskID)
+        activeTransferCancelFlags.removeValue(forKey: batch.taskID)
 
-        if clearClipboardOnFinish && failed.isEmpty && !wasCancelled {
+        if batch.clearClipboardOnFinish && batch.failedItems.isEmpty && !wasCancelled {
             clipboard = nil
         }
 
-        if isMove && !moved.isEmpty {
-            undoStack.record(.move(pairs: moved))
-        } else if !isMove && !copied.isEmpty {
-            undoStack.record(.copy(createdURLs: copied))
+        if batch.isMove && !batch.movedPairs.isEmpty {
+            undoStack.record(.move(pairs: batch.movedPairs, replaced: batch.replacedPairs))
+        } else if !batch.isMove && !batch.copiedURLs.isEmpty {
+            undoStack.record(.copy(createdURLs: batch.copiedURLs, replaced: batch.replacedPairs))
         }
 
-        if let idx = tasks.firstIndex(where: { $0.id == taskID }) {
+        if let idx = tasks.firstIndex(where: { $0.id == batch.taskID }) {
             tasks[idx].isCompleted = true
             tasks[idx].isCancelled = wasCancelled
             tasks[idx].isCancellable = false
-            tasks[idx].failedItems = failed
+            tasks[idx].failedItems = batch.failedItems
             tasks[idx].speedText = nil
             if wasCancelled {
                 tasks[idx].detail = t("已取消", "Cancelled")
-            } else if !failed.isEmpty {
+            } else if !batch.failedItems.isEmpty {
                 tasks[idx].progress = 1.0
-                tasks[idx].errorMessage = t("\(failed.count) 项失败", "\(failed.count) failed")
+                tasks[idx].errorMessage = t("\(batch.failedItems.count) 项失败", "\(batch.failedItems.count) failed")
                 tasks[idx].detail = t("部分失败，可点击重试", "Completed with failures")
             } else {
                 tasks[idx].progress = 1.0
@@ -2002,29 +1984,30 @@ public final class WorkspaceStore: ObservableObject {
 
         if wasCancelled {
             showToast(t("已取消传输任务", "Transfer cancelled"), isError: true)
-        } else if !failed.isEmpty {
-            showToast(t("传输完成，但有 \(failed.count) 项失败（可在底部任务面板重试）", "Finished with \(failed.count) failed item(s)"), isError: true)
-        } else if isMove && !moved.isEmpty {
-            showToast(t("已移动 \(moved.count) 项", "Moved \(moved.count) item\(moved.count == 1 ? "" : "s")"))
-        } else if !isMove && !copied.isEmpty {
-            showToast(t("已复制 \(copied.count) 项", "Copied \(copied.count) item\(copied.count == 1 ? "" : "s")"))
+        } else if !batch.failedItems.isEmpty {
+            showToast(t("传输完成，但有 \(batch.failedItems.count) 项失败（可在底部任务面板重试）", "Finished with \(batch.failedItems.count) failed item(s)"), isError: true)
+        } else if batch.isMove && !batch.movedPairs.isEmpty {
+            showToast(t("已移动 \(batch.movedPairs.count) 项", "Moved \(batch.movedPairs.count) item\(batch.movedPairs.count == 1 ? "" : "s")"))
+        } else if !batch.isMove && !batch.copiedURLs.isEmpty {
+            showToast(t("已复制 \(batch.copiedURLs.count) 项", "Copied \(batch.copiedURLs.count) item\(batch.copiedURLs.count == 1 ? "" : "s")"))
         }
 
         refreshAllPanes()
 
-        let resultURLs = isMove ? moved.map(\.toURL) : copied
+        let resultURLs = batch.isMove ? batch.movedPairs.map(\.toURL) : batch.copiedURLs
         if !resultURLs.isEmpty {
-            if activeTab.currentURL == destination.standardizedFileURL {
+            if activeTab.currentURL == batch.destination.standardizedFileURL {
                 activeTab.select(urls: resultURLs)
-            } else if inactivePane.activeTab.currentURL == destination.standardizedFileURL {
+            } else if inactivePane.activeTab.currentURL == batch.destination.standardizedFileURL {
                 inactivePane.activeTab.select(urls: resultURLs)
             }
         }
     }
 
-    /// 取消正在执行的传输任务（当前单文件安全写完后立即停止剩余队列）
+    /// 取消正在执行的传输任务（通过 copyfile 回调实现单个大文件也能中途安全取消并清理半成品）
     public func cancelTask(id: UUID) {
         cancelledTaskIDs.insert(id)
+        activeTransferCancelFlags[id]?.cancel()
         if let idx = tasks.firstIndex(where: { $0.id == id }) {
             tasks[idx].detail = t("正在取消...", "Cancelling...")
             tasks[idx].isCancellable = false
@@ -2105,8 +2088,15 @@ public final class WorkspaceStore: ObservableObject {
                 undoStack.record(.batchRename(pairs: pairs))
                 refreshAllPanes()
                 activeTab.select(urls: pairs.map(\.newURL))
-                showToast("Renamed \(pairs.count) items")
+                showToast(t("已重命名 \(pairs.count) 项", "Renamed \(pairs.count) items"))
             }
+        } catch let partial as BatchRenamePartialError {
+            batchRenameItems = nil
+            if !partial.completedPairs.isEmpty {
+                undoStack.record(.batchRename(pairs: partial.completedPairs))
+                refreshAllPanes()
+            }
+            showToast(partial.localizedDescription, isError: true)
         } catch {
             showToast(error.localizedDescription, isError: true)
         }
@@ -2140,14 +2130,19 @@ public final class WorkspaceStore: ObservableObject {
     public func duplicateSelected() {
         let urls = activeTab.selectedItems.map(\.url)
         guard !urls.isEmpty else { return }
-        do {
-            let created = try service.duplicateItems(urls)
-            undoStack.record(.copy(createdURLs: created))
+        let result = service.duplicateItemsBatch(urls)
+        if !result.succeeded.isEmpty {
+            undoStack.record(.copy(createdURLs: result.succeeded))
             refreshAllPanes()
-            activeTab.select(urls: created)
-            showToast("Duplicated \(created.count) item\(created.count == 1 ? "" : "s")")
-        } catch {
-            showToast(error.localizedDescription, isError: true)
+            activeTab.select(urls: result.succeeded)
+        }
+        if !result.failed.isEmpty {
+            showToast(
+                t("已创建 \(result.succeeded.count) 项副本，\(result.failed.count) 项失败", "Duplicated \(result.succeeded.count), \(result.failed.count) failed"),
+                isError: true
+            )
+        } else if !result.succeeded.isEmpty {
+            showToast(t("已创建 \(result.succeeded.count) 项副本", "Duplicated \(result.succeeded.count) item\(result.succeeded.count == 1 ? "" : "s")"))
         }
     }
 
@@ -2168,15 +2163,18 @@ public final class WorkspaceStore: ObservableObject {
         let items = activeTab.selectedItems
         guard !items.isEmpty else { return }
         let urls = items.map(\.url)
-        do {
-            let pairs = try service.moveToTrashWithMapping(urls)
-            if !pairs.isEmpty {
-                undoStack.record(.trash(pairs: pairs))
-            }
+        let result = service.moveToTrashBatch(urls)
+        if !result.succeeded.isEmpty {
+            undoStack.record(.trash(pairs: result.succeeded))
             refreshAllPanes()
-            showToast("Moved \(urls.count) item\(urls.count == 1 ? "" : "s") to Trash (Cmd+Z to undo)")
-        } catch {
-            showToast(error.localizedDescription, isError: true)
+        }
+        if !result.failed.isEmpty {
+            showToast(
+                t("已移入废纸篓 \(result.succeeded.count) 项（可 Cmd+Z 撤销），\(result.failed.count) 项失败", "Moved \(result.succeeded.count) to Trash (Cmd+Z to undo), \(result.failed.count) failed"),
+                isError: true
+            )
+        } else if !result.succeeded.isEmpty {
+            showToast(t("已移入废纸篓 \(result.succeeded.count) 项（可 Cmd+Z 撤销）", "Moved \(result.succeeded.count) item\(result.succeeded.count == 1 ? "" : "s") to Trash (Cmd+Z to undo)"))
         }
     }
 
@@ -2377,6 +2375,35 @@ public final class WorkspaceStore: ObservableObject {
     }
 
     // MARK: - Quick Access 收藏夹管理（支持自由拖拽排序、拖入固定、任意移除与恢复默认）
+
+    public func isPinnedFavorite(_ url: URL) -> Bool {
+        let targetPath = url.standardizedFileURL.path
+        return favorites.contains(where: { $0.url.standardizedFileURL.path == targetPath })
+    }
+
+    public func togglePinFavorite(_ url: URL) {
+        let targetPath = url.standardizedFileURL.path
+        if let existing = favorites.first(where: { $0.url.standardizedFileURL.path == targetPath }) {
+            removeFavorite(existing)
+        } else {
+            pinToFavorites(url)
+        }
+    }
+
+    /// 判断双栏当前目录是否位于同一磁盘卷（用于状态栏可用空间去重）
+    public var arePanesOnSameVolume: Bool {
+        guard isDualPane else { return false }
+        let leftUUID = try? leftPane.activeTab.currentURL
+            .resourceValues(forKeys: [.volumeUUIDStringKey])
+            .volumeUUIDString
+        let rightUUID = try? rightPane.activeTab.currentURL
+            .resourceValues(forKeys: [.volumeUUIDStringKey])
+            .volumeUUIDString
+        if let l = leftUUID, let r = rightUUID {
+            return l == r
+        }
+        return leftPane.activeTab.availableSpace == rightPane.activeTab.availableSpace
+    }
 
     public func pinToFavorites(_ url: URL, at insertIndex: Int? = nil) {
         let standardized = url.standardizedFileURL

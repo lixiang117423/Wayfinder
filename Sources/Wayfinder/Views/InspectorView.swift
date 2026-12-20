@@ -112,7 +112,7 @@ public struct InspectorView: View {
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 72, height: 72)
-                    Text(item.typeDescription)
+                    Text(SystemIntegrationService.localizedKindDescription(for: item, language: store.lang))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -190,7 +190,7 @@ public struct InspectorView: View {
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
 
-            metaRow(store.t("种类", "Kind"), value: item.typeDescription)
+            metaRow(store.t("种类", "Kind"), value: SystemIntegrationService.localizedKindDescription(for: item, language: store.lang))
 
             if item.isBrowsableFolder {
                 if let sizeResult = store.activeTab.folderSizes[item.url] {

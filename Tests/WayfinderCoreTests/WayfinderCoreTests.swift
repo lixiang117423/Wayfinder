@@ -338,4 +338,102 @@ final class WayfinderCoreTests: XCTestCase {
             [idA, idC]
         )
     }
+
+    func testBreadcrumbFoldingLocalizedKindAndDisplayPreferences() throws {
+        // 1. 面包屑从尾部保留并折叠左侧前缀，始终保证当前目录（最后一段）不被裁切
+        let segs = ["/", "Users", "lixiang", "Work", "01_projects", "01_微塑料Meta"]
+        let measure: (String) -> Double = { Double($0.count * 8) }
+
+        let allFit = SystemIntegrationService.visibleBreadcrumbSegments(
+            segs, maxWidth: 600, ellipsisWidth: 26, separatorWidth: 14, measure: measure
+        )
+        XCTAssertTrue(allFit.hidden.isEmpty)
+        XCTAssertEqual(allFit.shown, segs)
+
+        let partial = SystemIntegrationService.visibleBreadcrumbSegments(
+            segs, maxWidth: 240, ellipsisWidth: 26, separatorWidth: 14, measure: measure
+        )
+        XCTAssertFalse(partial.hidden.isEmpty)
+        XCTAssertEqual(partial.shown.last, "01_微塑料Meta")
+        XCTAssertEqual(partial.hidden + partial.shown, segs)
+
+        let narrow = SystemIntegrationService.visibleBreadcrumbSegments(
+            segs, maxWidth: 60, ellipsisWidth: 26, separatorWidth: 14, measure: measure
+        )
+        XCTAssertEqual(narrow.shown, ["01_微塑料Meta"])
+        XCTAssertEqual(narrow.hidden.count, segs.count - 1)
+
+        // 2. 种类列本地化 + 办公/科研扩展名映射表
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "", isDirectory: true, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "文件夹"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "docx", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "Word 文档"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "xlsx", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "Excel 表格"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "fasta", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "FASTA 序列"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "bib", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "BibTeX 文献"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "zip", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .zhHans
+            ),
+            "ZIP 压缩包"
+        )
+        XCTAssertEqual(
+            SystemIntegrationService.localizedKindDescription(
+                fileExtension: "docx", isDirectory: false, isPackage: false, isSymbolicLink: false, language: .en
+            ),
+            "Word Document"
+        )
+
+        // 3. 新版显示偏好向后兼容解码（默认单标签隐藏标签栏、标准行高、右键菜单默认顺序）
+        let legacyDecoded = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacyDecoded.alwaysShowTabBar)
+        XCTAssertTrue(legacyDecoded.focusFollowsMouse)
+        XCTAssertEqual(legacyDecoded.listRowDensity, .standard)
+        XCTAssertEqual(legacyDecoded.contextMenuOrder, FileContextMenuAction.defaultOrder)
+        XCTAssertTrue(legacyDecoded.hiddenContextMenuActions.isEmpty)
+
+        // 4. 自定义右键菜单顺序归一化、隐藏过滤与上下文条件（含一级直达压缩/解压）
+        let normalized = FileContextMenuAction.normalizedOrder([.compress, .copy, .compress])
+        XCTAssertEqual(normalized.prefix(2), [.compress, .copy])
+        XCTAssertEqual(normalized.count, FileContextMenuAction.allCases.count)
+
+        let dummyZip = FileItem(url: URL(fileURLWithPath: "/tmp/demo.zip"), name: "demo.zip", isDirectory: false)
+        let visibleForZip = FileContextMenuAction.visibleActions(
+            for: dummyZip,
+            isDualPane: false,
+            hasClipboard: false,
+            selectedCount: 1,
+            isArchive: true,
+            order: [.compress, .extractArchive, .copy, .moveToTrash],
+            hidden: [.airDrop, .tags]
+        )
+        XCTAssertEqual(Array(visibleForZip.prefix(4)), [.compress, .extractArchive, .copy, .moveToTrash])
+        XCTAssertFalse(visibleForZip.contains(.airDrop))
+        XCTAssertFalse(visibleForZip.contains(.paste))
+        XCTAssertFalse(visibleForZip.contains(.copyToOppositePane))
+        XCTAssertFalse(visibleForZip.contains(.toggleExpandFolder))
+    }
 }

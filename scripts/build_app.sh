@@ -30,8 +30,14 @@ fi
 echo "==> 2/4 生成应用图标 (.icns)"
 ICON_PNG="${WORK_TMP}/AppIcon_1024.png"
 ICONSET_DIR="${WORK_TMP}/AppIcon.iconset"
+MASTER_ICON="${PROJECT_DIR}/assets/icon/Wayfinder-icon-1024.png"
 mkdir -p "${ICONSET_DIR}"
-swift "${PROJECT_DIR}/scripts/generate_icon.swift" "${ICON_PNG}"
+if [[ -f "${MASTER_ICON}" ]]; then
+    cp -f "${MASTER_ICON}" "${ICON_PNG}"
+    echo "Using master icon PNG: ${MASTER_ICON}"
+else
+    swift "${PROJECT_DIR}/scripts/generate_icon.swift" "${ICON_PNG}"
+fi
 
 for sz in 16 32 128 256 512; do
     sips -z "${sz}" "${sz}" "${ICON_PNG}" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null

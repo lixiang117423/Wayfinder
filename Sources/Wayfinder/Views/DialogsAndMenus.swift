@@ -632,6 +632,24 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
+        TabView {
+            generalSettingsTab
+                .tabItem {
+                    Label(store.t("通用", "General"), systemImage: "gearshape")
+                }
+
+            ContextMenuOrderEditorView(store: store, showCloseButton: false)
+                .tabItem {
+                    Label(store.t("右键菜单", "Context Menu"), systemImage: "list.bullet.rectangle")
+                }
+        }
+        .frame(width: 580, height: 580)
+        .onChange(of: store.preferences) { _, _ in
+            store.savePreferences()
+        }
+    }
+
+    private var generalSettingsTab: some View {
         Form {
             Section(store.t("界面语言与外观", "Language & Appearance")) {
                 Picker(store.t("显示语言", "Interface Language"), selection: $store.preferences.language) {
@@ -659,6 +677,7 @@ public struct SettingsView: View {
                         Text(L10n.returnBehaviorTitle(mode, lang: store.lang)).tag(mode)
                     }
                 }
+                Toggle(store.t("双栏模式鼠标移入自动激活窗格（无需单击切换）", "Focus follows mouse between dual panes"), isOn: $store.preferences.focusFollowsMouse)
                 Toggle(store.t("双击空白处返回上一层目录", "Double-click empty area goes to parent folder"), isOn: $store.preferences.doubleClickEmptyGoesUp)
                 Toggle(store.t("双击压缩包在 Wayfinder 内直接解压（不弹出原生访达）", "Extract .zip / .tar.gz inside Wayfinder on double-click (no Finder popup)"), isOn: $store.preferences.extractArchivesOnDoubleClick)
                 Text(store.t("空格键始终触发原生 Quick Look 预览；F2 始终重命名；Cmd+O 始终打开。", "Spacebar always opens native macOS Quick Look; F2 always renames; Cmd+O always opens."))
@@ -667,6 +686,14 @@ public struct SettingsView: View {
             }
 
             Section(store.t("显示与会话", "Display & Session")) {
+                Picker(store.t("列表行高", "List Row Density"), selection: $store.preferences.listRowDensity) {
+                    ForEach(ListRowDensity.allCases, id: \.self) { density in
+                        Text(L10n.listRowDensityTitle(density, lang: store.lang)).tag(density)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle(store.t("始终显示标签栏与绝对路径（关闭时单标签自动隐藏以节省纵向空间）", "Always show tab bar & absolute path (auto-hide on single tab when off)"), isOn: $store.preferences.alwaysShowTabBar)
                 Toggle(store.t("右侧窗格锁定显示「下载」目录（左侧自由切换）", "Lock right pane to Downloads folder (left pane browses freely)"), isOn: $store.preferences.lockRightPaneToDownloads)
                 Toggle(store.t("显示所有文件扩展名", "Show all filename extensions"), isOn: $store.preferences.showFileExtensions)
                 Toggle(store.t("启动时自动恢复上次标签与布局", "Restore tabs and layout on launch"), isOn: $store.preferences.rememberSessionOnRestart)
@@ -757,10 +784,171 @@ public struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 560, height: 550)
-        .onChange(of: store.preferences) { _, _ in
-            store.savePreferences()
+    }
+}
+
+/// 可拖拽排序 + 上移/下移/置顶 + 显隐控制的右键菜单顺序自定义编辑器（设置页与弹窗共用）
+public struct ContextMenuOrderEditorView: View {
+    @ObservedObject var store: WorkspaceStore
+    let showCloseButton: Bool
+
+    public init(store: WorkspaceStore, showCloseButton: Bool = true) {
+        self.store = store
+        self.showCloseButton = showCloseButton
+    }
+
+    private var orderedActions: [FileContextMenuAction] {
+        FileContextMenuAction.normalizedOrder(store.preferences.contextMenuOrder)
+    }
+
+    private func isActionVisible(_ action: FileContextMenuAction) -> Bool {
+        !store.preferences.hiddenContextMenuActions.contains(action)
+    }
+
+    private func setActionVisible(_ action: FileContextMenuAction, visible: Bool) {
+        var hidden = Set(store.preferences.hiddenContextMenuActions)
+        if visible {
+            hidden.remove(action)
+        } else {
+            hidden.insert(action)
         }
+        store.preferences.hiddenContextMenuActions = Array(hidden)
+        store.savePreferences()
+    }
+
+    private func moveAction(from index: Int, to destination: Int) {
+        var list = orderedActions
+        guard index >= 0, index < list.count, destination >= 0, destination < list.count, index != destination else { return }
+        let item = list.remove(at: index)
+        list.insert(item, at: destination)
+        store.preferences.contextMenuOrder = list
+        store.savePreferences()
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(store.t("自定义文件右键菜单顺序", "Customize File Context Menu Order"))
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(store.t("支持上下拖拽排序、点击按钮置顶/微调，或取消勾选隐藏不常用项（即时生效）", "Drag rows, use buttons to reorder/pin to top, or uncheck items to hide (takes effect immediately)"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            List {
+                ForEach(Array(orderedActions.enumerated()), id: \.element) { idx, action in
+                    HStack(spacing: 8) {
+                        Image(systemName: "line.3.horizontal")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                            .frame(width: 14)
+
+                        Text("\(idx + 1)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20, alignment: .trailing)
+
+                        Toggle(isOn: Binding(
+                            get: { isActionVisible(action) },
+                            set: { setActionVisible(action, visible: $0) }
+                        )) {
+                            EmptyView()
+                        }
+                        .toggleStyle(.checkbox)
+                        .labelsHidden()
+
+                        Text(
+                            L10n.contextMenuActionTitle(
+                                action,
+                                lang: store.lang,
+                                editorApp: store.preferences.preferredEditorApp,
+                                terminalApp: store.preferences.preferredTerminalApp
+                            )
+                        )
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(isActionVisible(action) ? Color.primary : Color.secondary)
+
+                        if let hint = L10n.contextMenuConditionHint(action, lang: store.lang) {
+                            Text(hint)
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(Color.primary.opacity(0.06)))
+                        }
+
+                        Spacer(minLength: 4)
+
+                        HStack(spacing: 2) {
+                            Button {
+                                moveAction(from: idx, to: 0)
+                            } label: {
+                                Image(systemName: "arrow.up.to.line")
+                                    .font(.system(size: 10.5))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(idx == 0)
+                            .help(store.t("置顶", "Move to Top"))
+
+                            Button {
+                                moveAction(from: idx, to: idx - 1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 10.5))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(idx == 0)
+                            .help(store.t("上移", "Move Up"))
+
+                            Button {
+                                moveAction(from: idx, to: idx + 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 10.5))
+                                    .frame(width: 20, height: 20)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(idx == orderedActions.count - 1)
+                            .help(store.t("下移", "Move Down"))
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .onMove { source, destination in
+                    var list = orderedActions
+                    list.move(fromOffsets: source, toOffset: destination)
+                    store.preferences.contextMenuOrder = list
+                    store.savePreferences()
+                }
+            }
+            .listStyle(.inset(alternatesRowBackgrounds: true))
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.primary.opacity(0.1), lineWidth: 1)
+            )
+
+            HStack {
+                Button(store.t("恢复默认顺序与显示", "Reset to Default")) {
+                    store.preferences.contextMenuOrder = FileContextMenuAction.defaultOrder
+                    store.preferences.hiddenContextMenuActions = []
+                    store.savePreferences()
+                }
+                Spacer()
+                if showCloseButton {
+                    Button(store.t("完成", "Done")) {
+                        store.isShowingContextMenuCustomizer = false
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .padding(16)
     }
 }
 
@@ -924,6 +1112,28 @@ public struct WayfinderMenuCommands: Commands {
                     }
                 }
             }
+
+            Menu(store.t("列表行高", "List Row Density")) {
+                ForEach(ListRowDensity.allCases, id: \.self) { density in
+                    Button {
+                        store.preferences.listRowDensity = density
+                        store.savePreferences()
+                    } label: {
+                        HStack {
+                            Text(L10n.listRowDensityTitle(density, lang: store.lang))
+                            if store.preferences.listRowDensity == density { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+
+            Toggle(store.t("始终显示标签栏与路径", "Always Show Tab Bar & Path"), isOn: Binding(
+                get: { store.preferences.alwaysShowTabBar },
+                set: {
+                    store.preferences.alwaysShowTabBar = $0
+                    store.savePreferences()
+                }
+            ))
 
             Menu(store.t("外观材质风格", "Appearance Style")) {
                 ForEach(AppAppearanceStyle.allCases, id: \.self) { style in

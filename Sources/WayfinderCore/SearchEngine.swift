@@ -149,13 +149,22 @@ public enum FuzzySearchScorer {
 
 /// 统一多后端搜索引擎（fd 极速递归 + Spotlight 目录/全盘多词模糊聚焦 + Raycast 协同）
 public enum SearchEngine {
-    /// 查找本机已安装的 fd 可执行文件（显式路径，不依赖不可控 PATH）
+    /// 查找本机已安装的 fd 可执行文件（优先显式 Homebrew/系统路径，同时兼容 PATH 中的自定义安装）
     public static func fdExecutablePath() -> String? {
-        let candidates = [
+        var candidates = [
             "/opt/homebrew/bin/fd",
             "/usr/local/bin/fd",
+            "/opt/local/bin/fd",
             "/usr/bin/fd"
         ]
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = String(dir) + "/fd"
+                if !candidates.contains(candidate) {
+                    candidates.append(candidate)
+                }
+            }
+        }
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 

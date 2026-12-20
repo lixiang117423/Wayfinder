@@ -65,8 +65,10 @@ public struct SidebarView: View {
         .background {
             if glassActive {
                 NativeTranslucentSurface(enabled: true, material: .sidebar)
+                    .ignoresSafeArea(.container, edges: .top)
             } else {
                 Color(nsColor: .windowBackgroundColor)
+                    .ignoresSafeArea(.container, edges: .top)
             }
         }
     }
@@ -97,7 +99,7 @@ public struct SidebarView: View {
                         QuickAccessRowView(
                             fav: fav,
                             displayTitle: L10n.favoriteDisplayName(fav, lang: store.lang),
-                            isSelected: store.activeTab.currentURL == fav.url,
+                            isSelected: store.activeTab.currentURL.standardizedFileURL.path == fav.url.standardizedFileURL.path,
                             isBeingDragged: draggingFavoriteID == fav.id,
                             isDropHighlight: highlightedDropID == fav.id,
                             onTap: {
@@ -282,7 +284,7 @@ public struct SidebarView: View {
             sectionHeader(title: store.t("最近访问", "Recent Folders"), isExpanded: $isRecentExpanded)
             if isRecentExpanded {
                 ForEach(store.recentFolders.prefix(6), id: \.self) { url in
-                    let isSelected = store.activeTab.currentURL == url
+                    let isSelected = store.activeTab.currentURL.standardizedFileURL.path == url.standardizedFileURL.path
                     Button {
                         QuickLookCoordinator.shared.claimFocus()
                         store.navigateActiveTab(to: url)
@@ -327,7 +329,7 @@ public struct SidebarView: View {
             sectionHeader(title: store.t("磁盘位置", "Locations"), isExpanded: $isVolumesExpanded)
             if isVolumesExpanded {
                 ForEach(store.volumes) { volume in
-                    let isSelected = store.activeTab.currentURL == volume.url
+                    let isSelected = store.activeTab.currentURL.standardizedFileURL.path == volume.url.standardizedFileURL.path
                     HStack(spacing: 4) {
                         Button {
                             QuickLookCoordinator.shared.claimFocus()
@@ -488,7 +490,7 @@ private struct QuickAccessRowView: View {
     @State private var isHovered = false
 
     private var resolvedIconName: String {
-        if fav.iconColor != .default && fav.systemImage == "folder" {
+        if fav.systemImage == "folder" {
             return "folder.fill"
         }
         return fav.systemImage
@@ -498,7 +500,10 @@ private struct QuickAccessRowView: View {
         if let custom = fav.iconColor.swiftUIColor {
             return custom
         }
-        return isSelected ? Color.accentColor : Color.secondary
+        if isSelected {
+            return Color.accentColor
+        }
+        return fav.systemImage == "folder" ? Color.secondary.opacity(0.85) : Color.secondary
     }
 
     private var selectedBackgroundTint: Color {

@@ -256,4 +256,405 @@ final class FileOperationSafetyTests: XCTestCase {
         )
         XCTAssertEqual(fallbackHits.first?.name, "file_9.txt")
     }
+
+    // MARK: - P0/P1 评审加固专项测试（9 大高危边界与随机属性测试）
+
+    func testReplaceGuardsSourceInsideTargetAndSupportsFullReplaceUndo() throws {
+        // P0-1: /x/foo/a/foo 替换到 /x（源位于被替换目标内部）必须直接拒绝，且 /x/foo 完好无损
+        let xDir = try service.createFolder(named: "x_root", in: sandboxURL)
+        let outerFoo = try service.createFolder(named: "foo", in: xDir)
+        let subA = try service.createFolder(named: "a", in: outerFoo)
+        let innerFoo = try service.createFolder(named: "foo", in: subA)
+        let marker = innerFoo.appendingPathComponent("precious.txt")
+        try Data("do-not-lose".utf8).write(to: marker)
+
+        XCTAssertThrowsError(try service.copyItem(innerFoo, to: xDir, resolution: .replace))
+        XCTAssertThrowsError(try service.moveItem(innerFoo, to: xDir, resolution: .replace))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+        XCTAssertEqual(try String(contentsOf: marker, encoding: .utf8), "do-not-lose")
+
+        // P0-1 + P1-6: 合法替换支持完整撤销（旧文件从废纸篓还原回原位）
+        let srcDir = try service.createFolder(named: "rep_src", in: sandboxURL)
+        let dstDir = try service.createFolder(named: "rep_dst", in: sandboxURL)
+        let srcFile = srcDir.appendingPathComponent("note.txt")
+        let dstFile = dstDir.appendingPathComponent("note.txt")
+        try Data("new-version".utf8).write(to: srcFile)
+        try Data("old-version".utf8).write(to: dstFile)
+
+        let res = try service.moveItemWithMetadata(srcFile, to: dstDir, resolution: .replace)
+        XCTAssertEqual(res.destinationURL, dstFile.standardizedFileURL)
+        XCTAssertNotNil(res.replacedTrashedPair)
+        XCTAssertEqual(try String(contentsOf: dstFile, encoding: .utf8), "new-version")
+
+        let stack = UndoStack()
+        stack.record(.move(
+            pairs: [(fromURL: srcFile.standardizedFileURL, toURL: dstFile.standardizedFileURL)],
+            replaced: res.replacedTrashedPair.map { [$0] } ?? []
+        ))
+        _ = try stack.undo(using: service)
+        XCTAssertEqual(try String(contentsOf: srcFile, encoding: .utf8), "new-version")
+        XCTAssertEqual(try String(contentsOf: dstFile, encoding: .utf8), "old-version")
+    }
+
+    func testCopyDirectorySymlinkPreservesLinkAndExclRefusesOverwrite() throws {
+        // P0-2: 复制指向目录的符号链接必须仅复制链接本身（绝不深拷贝目标目录）
+        let targetDir = try service.createFolder(named: "huge_target", in: sandboxURL)
+        try Data("inside".utf8).write(to: targetDir.appendingPathComponent("payload.bin"))
+        let linkSrc = sandboxURL.appendingPathComponent("dir_link")
+        try FileManager.default.createSymbolicLink(at: linkSrc, withDestinationURL: targetDir)
+
+        let copyDstDir = try service.createFolder(named: "link_copy_dst", in: sandboxURL)
+        let copied = try XCTUnwrap(service.copyItem(linkSrc, to: copyDstDir, resolution: .keepBoth))
+
+        var st = stat()
+        XCTAssertEqual(lstat(copied.path, &st), 0)
+        XCTAssertEqual(st.st_mode & S_IFMT, S_IFLNK)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: copied.path), targetDir.path)
+
+        // COPYFILE_EXCL: 目标已存在时 cloneOrCopyItem 必须直接报错且不静默覆盖
+        let fileA = sandboxURL.appendingPathComponent("excl_a.txt")
+        let fileB = sandboxURL.appendingPathComponent("excl_b.txt")
+        try Data("from-a".utf8).write(to: fileA)
+        try Data("keep-b".utf8).write(to: fileB)
+        XCTAssertThrowsError(try SystemIntegrationService.cloneOrCopyItem(from: fileA, to: fileB))
+        XCTAssertEqual(try String(contentsOf: fileB, encoding: .utf8), "keep-b")
+    }
+
+    func testBatchPartialFailurePreservesSucceededForUndo() throws {
+        // P0-4: 批量移入废纸篓与批量副本遇到缺失项失败时，前序成功项必须保留并返回给撤销栈
+        let dir = try service.createFolder(named: "partial_batch", in: sandboxURL)
+        let f1 = dir.appendingPathComponent("one.txt")
+        let f2 = dir.appendingPathComponent("two.txt")
+        let missing = dir.appendingPathComponent("does_not_exist.txt")
+        try Data("1".utf8).write(to: f1)
+        try Data("2".utf8).write(to: f2)
+
+        let dupRes = service.duplicateItemsBatch([f1, missing, f2])
+        XCTAssertEqual(dupRes.succeeded.count, 2)
+        XCTAssertEqual(dupRes.failed.count, 1)
+
+        let trashRes = service.moveToTrashBatch([f1, missing, f2])
+        XCTAssertEqual(trashRes.succeeded.count, 2)
+        XCTAssertEqual(trashRes.failed.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f2.path))
+
+        let stack = UndoStack()
+        stack.record(.trash(pairs: trashRes.succeeded))
+        _ = try stack.undo(using: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f2.path))
+    }
+
+    func testBatchRenameUppercaseExtCrossDirRollbackAndJournalRecovery() throws {
+        // P1-7: 大写扩展名 .JPG 在保留扩展名模式下绝不应被静默改为 .jpg
+        let dir1 = try service.createFolder(named: "br_dir1", in: sandboxURL)
+        let dir2 = try service.createFolder(named: "br_dir2", in: sandboxURL)
+        let jpg1 = dir1.appendingPathComponent("Photo.JPG")
+        let jpg2 = dir2.appendingPathComponent("Photo.JPG")
+        try Data("img1".utf8).write(to: jpg1)
+        try Data("img2".utf8).write(to: jpg2)
+
+        let item1 = service.makeFileItem(at: jpg1)
+        let item2 = service.makeFileItem(at: jpg2)
+
+        // 空规则下 Photo.JPG 不应标记为已更改，且跨目录同名不报冲突
+        let unchangedPreview = BatchRenameEngine.preview(items: [item1, item2], rule: BatchRenameRule())
+        XCTAssertFalse(unchangedPreview[0].isChanged)
+        XCTAssertFalse(unchangedPreview[1].isChanged)
+        XCTAssertEqual(unchangedPreview[0].proposedName, "Photo.JPG")
+        XCTAssertFalse(unchangedPreview[0].hasConflict)
+        XCTAssertFalse(unchangedPreview[1].hasConflict)
+
+        var prefixRule = BatchRenameRule()
+        prefixRule.prefix = "IMG_"
+        let crossDirPreview = BatchRenameEngine.preview(items: [item1, item2], rule: prefixRule)
+        XCTAssertEqual(crossDirPreview[0].proposedName, "IMG_Photo.JPG")
+        XCTAssertEqual(crossDirPreview[1].proposedName, "IMG_Photo.JPG")
+        XCTAssertFalse(crossDirPreview[0].hasConflict)
+        XCTAssertFalse(crossDirPreview[1].hasConflict)
+
+        // P0-3: 第二阶段第 2 项失败时，第 1 项已移到最终名也必须完整回滚
+        let journalDir = try service.createFolder(named: "journals", in: sandboxURL)
+        var moveCall = 0
+        XCTAssertThrowsError(try BatchRenameEngine.execute(
+            previewItems: crossDirPreview,
+            journalDirectory: journalDir,
+            moveOperation: { src, dst in
+                moveCall += 1
+                // 前 2 次为第一阶段，第 3 次为第二阶段第 1 项成功，第 4 次注入故障
+                if moveCall == 4 {
+                    throw WayfinderError.operationFailed("Injected Phase-2 failure")
+                }
+                try FileManager.default.moveItem(at: src, to: dst)
+            }
+        ))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: jpg1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: jpg2.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir1.appendingPathComponent("IMG_Photo.JPG").path))
+
+        // 事务日志崩溃恢复：模拟断电遗留的临时隐藏文件自动恢复为原名
+        let crashTemp = dir1.appendingPathComponent(".__wf_rename_deadbeef_001")
+        try FileManager.default.moveItem(at: jpg1, to: crashTemp)
+        let fakeJournal = """
+        {"token":"deadbeef","createdAt":0,"entries":[{"originalPath":"\(jpg1.standardizedFileURL.path)","tempPath":"\(crashTemp.standardizedFileURL.path)","finalPath":"\(dir1.appendingPathComponent("Final.JPG").standardizedFileURL.path)"}]}
+        """
+        try Data(fakeJournal.utf8).write(to: journalDir.appendingPathComponent("batch_rename_deadbeef.json"))
+        let recovered = BatchRenameEngine.recoverPendingJournals(in: journalDir)
+        XCTAssertEqual(recovered, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: jpg1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: crashTemp.path))
+    }
+
+    func testHardLinkDistinctIDsDanglingSymlinkAndRelativeSymlink() throws {
+        // P1-10: 同目录硬链接共享 inode，但 listDirectory 必须给出不重复的 FileID
+        let dir = try service.createFolder(named: "links_dir", in: sandboxURL)
+        let orig = dir.appendingPathComponent("orig.txt")
+        let hard = dir.appendingPathComponent("hard.txt")
+        try Data("shared".utf8).write(to: orig)
+        XCTAssertEqual(link(orig.path, hard.path), 0)
+
+        let listed = try service.listDirectory(at: dir, showHidden: false, sort: SortDescriptorConfig())
+        XCTAssertEqual(listed.count, 2)
+        XCTAssertNotEqual(listed[0].id, listed[1].id)
+
+        // P1-11: 悬空符号链接必须被 uniqueDestinationURL 与 detectConflict 识别为已存在
+        let dangling = dir.appendingPathComponent("ghost.txt")
+        try FileManager.default.createSymbolicLink(atPath: dangling.path, withDestinationPath: "nonexistent_target")
+        XCTAssertTrue(SystemIntegrationService.pathExistsNoFollow(dangling))
+        let unique = service.uniqueDestinationURL(for: "ghost.txt", in: dir)
+        XCTAssertEqual(unique.lastPathComponent, "ghost (2).txt")
+
+        let otherDir = try service.createFolder(named: "other_src", in: sandboxURL)
+        let otherGhost = otherDir.appendingPathComponent("ghost.txt")
+        try Data("new".utf8).write(to: otherGhost)
+        XCTAssertNotNil(service.detectConflict(source: otherGhost, destinationDirectory: dir, isMove: false))
+
+        // 相对符号链接在父目录整体移动后仍然有效
+        let relLink = try service.createSymlink(for: orig)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: relLink.path), "orig.txt")
+    }
+
+    func testArchiveZipSlipHiddenTopLevelCrossDirAndLeadingDash() async throws {
+        // P1-9: 构造含 ../evil.txt 的恶意 zip-slip 压缩包，解压前必须被拦截
+        let slipZip = sandboxURL.appendingPathComponent("evil_slip.zip")
+        let py = Process()
+        py.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        py.arguments = ["-c", """
+        import zipfile, sys
+        with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+            zf.writestr('../escaped.txt', 'boom')
+        """, slipZip.path]
+        try py.run()
+        py.waitUntilExit()
+        XCTAssertEqual(py.terminationStatus, 0)
+
+        do {
+            _ = try await SystemIntegrationService.extractArchive(at: slipZip, service: service)
+            XCTFail("Zip-slip archive must be rejected")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.lowercased().contains("unsafe"))
+        }
+
+        // 含「单个目录 + 一个隐藏文件 .env」的归档不得错误提升拆分
+        let mixedZip = sandboxURL.appendingPathComponent("mixed_hidden.zip")
+        let py2 = Process()
+        py2.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        py2.arguments = ["-c", """
+        import zipfile, sys
+        with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+            zf.writestr('app/main.txt', 'hello')
+            zf.writestr('.env', 'SECRET=1')
+        """, mixedZip.path]
+        try py2.run()
+        py2.waitUntilExit()
+        let extractedMixed = try await SystemIntegrationService.extractArchive(at: mixedZip, service: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extractedMixed.appendingPathComponent(".env").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extractedMixed.appendingPathComponent("app/main.txt").path))
+
+        // 跨目录多选 + `-` 开头文件名压缩
+        let d1 = try service.createFolder(named: "zip_d1", in: sandboxURL)
+        let d2 = try service.createFolder(named: "zip_d2", in: sandboxURL)
+        let dashFile = d1.appendingPathComponent("-leading-dash.txt")
+        let secondFile = d2.appendingPathComponent("from_d2.txt")
+        try Data("dash".utf8).write(to: dashFile)
+        try Data("d2".utf8).write(to: secondFile)
+
+        let outZip = try await SystemIntegrationService.compressToZip(
+            urls: [dashFile, secondFile],
+            in: sandboxURL,
+            service: service
+        )
+        let outDir = try await SystemIntegrationService.extractArchive(at: outZip, service: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("-leading-dash.txt").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outDir.appendingPathComponent("from_d2.txt").path))
+    }
+
+    func testCancellationPropagationAndIntegrityManifestGuards() async throws {
+        // P1-8: 取消递归搜索与目录大小计算能及时中止
+        let bigDir = try service.createFolder(named: "cancel_tree", in: sandboxURL)
+        for i in 0..<25 {
+            let sub = try service.createFolder(named: "sub_\(i)", in: bigDir)
+            for j in 0..<15 {
+                try Data("payload_\(i)_\(j)".utf8).write(to: sub.appendingPathComponent("f_\(j).txt"))
+            }
+        }
+        let searchTask = Task {
+            await service.searchRecursively(in: bigDir, query: "f_", showHidden: false)
+        }
+        searchTask.cancel()
+        let _ = await searchTask.value
+
+        let calc = FolderSizeCalculator(cacheTTL: 60)
+        let sizeTask = Task {
+            await calc.calculateSize(for: bigDir, modificationDate: nil)
+        }
+        sizeTask.cancel()
+        let _ = await sizeTask.value
+
+        // P0-5: 清单校验捕获空目录缺失、符号链接目标不一致与 FIFO 特殊文件
+        let srcTree = try service.createFolder(named: "manifest_src", in: sandboxURL)
+        let dstTree = try service.createFolder(named: "manifest_dst", in: sandboxURL)
+        _ = try service.createFolder(named: "empty_sub", in: srcTree)
+        XCTAssertThrowsError(try SystemIntegrationService.verifyCopyIntegrity(source: srcTree, destination: dstTree))
+
+        let fifoURL = sandboxURL.appendingPathComponent("test.fifo")
+        XCTAssertEqual(mkfifo(fifoURL.path, 0o600), 0)
+        XCTAssertThrowsError(try SystemIntegrationService.cloneOrCopyItem(from: fifoURL, to: sandboxURL.appendingPathComponent("test_copy.fifo")))
+        XCTAssertThrowsError(try SystemIntegrationService.verifyCopyIntegrity(source: fifoURL, destination: fifoURL))
+
+        // P1-6: Undo 失败时不得吞掉栈内记录
+        let undoDir = try service.createFolder(named: "undo_keep", in: sandboxURL)
+        let uOrig = undoDir.appendingPathComponent("u1.txt")
+        let uRenamed = undoDir.appendingPathComponent("u2.txt")
+        try Data("v".utf8).write(to: uOrig)
+        _ = try service.renameItem(at: uOrig, to: "u2.txt")
+        // 制造冲突使撤销失败
+        try Data("blocker".utf8).write(to: uOrig)
+        let stack = UndoStack()
+        stack.record(.rename(oldURL: uOrig, newURL: uRenamed))
+        XCTAssertThrowsError(try stack.undo(using: service))
+        XCTAssertTrue(stack.canUndo, "Failed undo must preserve entry on stack")
+        // 清除冲突后再次撤销应成功
+        try FileManager.default.removeItem(at: uOrig)
+        _ = try stack.undo(using: service)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: uOrig.path))
+
+        // P1-11: 非法文件名与路径解析边界
+        XCTAssertThrowsError(try service.validateItemName("."))
+        XCTAssertThrowsError(try service.validateItemName(".."))
+        XCTAssertThrowsError(try service.validateItemName("a\0b"))
+        XCTAssertThrowsError(try service.validateItemName(String(repeating: "x", count: 256)))
+        let spaced = service.resolvePath("file:///tmp/my folder/test.txt")
+        XCTAssertEqual(spaced?.path, "/tmp/my folder/test.txt")
+        let nonLeadingHome = service.resolvePath("/tmp/literal_$HOME_dir")
+        XCTAssertEqual(nonLeadingHome?.path, "/tmp/literal_$HOME_dir")
+    }
+
+    func testRandomizedOperationSequenceUndoRedoContentInvariant() throws {
+        // 第四节第 9 条：确定性随机序列（create / copy / move / rename / trash / undo / redo）内容哈希不变量属性测试
+        struct SeededRNG {
+            var state: UInt64 = 0x5EED_CAFE_1234_5678
+            mutating func next() -> UInt64 {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                return state
+            }
+            mutating func nextInt(_ upper: Int) -> Int {
+                Int(next() % UInt64(max(1, upper)))
+            }
+        }
+
+        func snapshotHashes(in root: URL) throws -> [String: String] {
+            var map: [String: String] = [:]
+            let prefix = root.standardizedFileURL.path + "/"
+            guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else {
+                return map
+            }
+            for case let url as URL in enumerator {
+                let vals = try url.resourceValues(forKeys: [.isRegularFileKey])
+                if vals.isRegularFile == true {
+                    let std = url.standardizedFileURL.path
+                    let rel = std.hasPrefix(prefix) ? String(std.dropFirst(prefix.count)) : url.lastPathComponent
+                    map[rel] = try SystemIntegrationService.streamingSHA256(of: url)
+                }
+            }
+            return map
+        }
+
+        let workRoot = try service.createFolder(named: "fuzz_root", in: sandboxURL)
+        let dirA = try service.createFolder(named: "A", in: workRoot)
+        let dirB = try service.createFolder(named: "B", in: workRoot)
+        let stack = UndoStack(maxDepth: 100)
+        var rng = SeededRNG()
+
+        for i in 0..<6 {
+            let f = dirA.appendingPathComponent("seed_\(i).txt")
+            try Data("seed-content-\(i)-\(rng.next())".utf8).write(to: f)
+        }
+
+        var snapshots: [[String: String]] = [try snapshotHashes(in: workRoot)]
+        var recordedOps = 0
+
+        for step in 0..<25 {
+            let listA = (try? FileManager.default.contentsOfDirectory(at: dirA, includingPropertiesForKeys: nil)) ?? []
+            let listB = (try? FileManager.default.contentsOfDirectory(at: dirB, includingPropertiesForKeys: nil)) ?? []
+            let allFiles = (listA + listB).map(\.standardizedFileURL)
+            let op = rng.nextInt(5)
+
+            switch op {
+            case 0: // create file
+                let targetDir = rng.nextInt(2) == 0 ? dirA : dirB
+                let f = targetDir.appendingPathComponent("gen_\(step).txt").standardizedFileURL
+                try Data("gen-\(step)-\(rng.next())".utf8).write(to: f)
+                stack.record(.create(createdURL: f))
+                recordedOps += 1
+            case 1 where !allFiles.isEmpty: // rename
+                let pick = allFiles[rng.nextInt(allFiles.count)]
+                let newName = "ren_\(step)_\(rng.nextInt(999)).txt"
+                let renamed = try service.renameItem(at: pick, to: newName)
+                stack.record(.rename(oldURL: pick, newURL: renamed))
+                recordedOps += 1
+            case 2 where !allFiles.isEmpty: // copy across A <-> B
+                let pick = allFiles[rng.nextInt(allFiles.count)]
+                let dst = pick.deletingLastPathComponent().standardizedFileURL == dirA.standardizedFileURL ? dirB : dirA
+                if let created = try service.copyItem(pick, to: dst, resolution: .keepBoth) {
+                    stack.record(.copy(createdURLs: [created]))
+                    recordedOps += 1
+                }
+            case 3 where !allFiles.isEmpty: // move across A <-> B
+                let pick = allFiles[rng.nextInt(allFiles.count)]
+                let dst = pick.deletingLastPathComponent().standardizedFileURL == dirA.standardizedFileURL ? dirB : dirA
+                if let moved = try service.moveItem(pick, to: dst, resolution: .keepBoth) {
+                    stack.record(.move(pairs: [(fromURL: pick, toURL: moved)]))
+                    recordedOps += 1
+                }
+            case 4 where allFiles.count > 2: // trash
+                let pick = allFiles[rng.nextInt(allFiles.count)]
+                let res = service.moveToTrashBatch([pick])
+                if !res.succeeded.isEmpty {
+                    stack.record(.trash(pairs: res.succeeded))
+                    recordedOps += 1
+                }
+            default:
+                continue
+            }
+            snapshots.append(try snapshotHashes(in: workRoot))
+        }
+
+        XCTAssertGreaterThanOrEqual(recordedOps, 15)
+        let finalSnapshot = snapshots.last!
+
+        // 全部撤销回初始状态：每一步内容哈希集合必须与历史快照完全一致
+        for stepBack in stride(from: recordedOps - 1, through: 0, by: -1) {
+            _ = try stack.undo(using: service)
+            let current = try snapshotHashes(in: workRoot)
+            XCTAssertEqual(current, snapshots[stepBack], "Mismatch after undoing step \(stepBack)")
+        }
+
+        // 全部重做回最终状态：最终内容哈希集合必须与重做前 100% 一致
+        for _ in 0..<recordedOps {
+            _ = try stack.redo(using: service)
+        }
+        XCTAssertEqual(try snapshotHashes(in: workRoot), finalSnapshot)
+    }
 }

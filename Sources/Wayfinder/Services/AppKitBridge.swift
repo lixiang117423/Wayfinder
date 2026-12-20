@@ -40,6 +40,13 @@ public final class IconCache {
 
         if !item.isPackage && !item.fileExtension.isEmpty {
             let ext = item.fileExtension.lowercased()
+            if let badge = Self.scientificBadgeSpec(for: ext) {
+                let key = "sci-badge::\(badge.label)::\(intSize)" as NSString
+                if let hit = cache.object(forKey: key) { return hit }
+                let rendered = Self.renderDocumentBadgeIcon(label: badge.label, accent: badge.color, size: size)
+                cache.setObject(rendered, forKey: key)
+                return rendered
+            }
             let key = "ext::\(ext)::\(intSize)" as NSString
             if let hit = cache.object(forKey: key) { return hit }
             let raw = UTType(filenameExtension: ext).map { NSWorkspace.shared.icon(for: $0) }
@@ -58,6 +65,118 @@ public final class IconCache {
         copy.size = NSSize(width: size, height: size)
         cache.setObject(copy, forKey: key)
         return copy
+    }
+
+    /// 常见科研 / 生信 / 脚本扩展名的自定义文档角标图标配置
+    private static func scientificBadgeSpec(for ext: String) -> (label: String, color: NSColor)? {
+        switch ext {
+        case "md", "markdown": return ("MD", NSColor(srgbRed: 0.20, green: 0.45, blue: 0.78, alpha: 1))
+        case "qmd": return ("QMD", NSColor(srgbRed: 0.27, green: 0.52, blue: 0.85, alpha: 1))
+        case "rmd": return ("RMD", NSColor(srgbRed: 0.16, green: 0.44, blue: 0.72, alpha: 1))
+        case "bib": return ("BIB", NSColor(srgbRed: 0.68, green: 0.40, blue: 0.15, alpha: 1))
+        case "tex": return ("TEX", NSColor(srgbRed: 0.12, green: 0.50, blue: 0.44, alpha: 1))
+        case "fa", "fasta", "fna", "faa", "fas": return ("FA", NSColor(srgbRed: 0.12, green: 0.56, blue: 0.39, alpha: 1))
+        case "fq", "fastq": return ("FQ", NSColor(srgbRed: 0.08, green: 0.52, blue: 0.56, alpha: 1))
+        case "gff", "gff3", "gtf": return ("GFF", NSColor(srgbRed: 0.34, green: 0.36, blue: 0.76, alpha: 1))
+        case "vcf", "bcf": return ("VCF", NSColor(srgbRed: 0.52, green: 0.28, blue: 0.68, alpha: 1))
+        case "bam", "sam", "cram": return ("BAM", NSColor(srgbRed: 0.74, green: 0.22, blue: 0.30, alpha: 1))
+        case "bed", "bedgraph": return ("BED", NSColor(srgbRed: 0.80, green: 0.42, blue: 0.14, alpha: 1))
+        case "nwk", "newick", "tre", "tree": return ("TRE", NSColor(srgbRed: 0.36, green: 0.50, blue: 0.22, alpha: 1))
+        case "r": return ("R", NSColor(srgbRed: 0.15, green: 0.42, blue: 0.75, alpha: 1))
+        case "rds", "rdata", "rda": return ("RDS", NSColor(srgbRed: 0.22, green: 0.38, blue: 0.66, alpha: 1))
+        case "py": return ("PY", NSColor(srgbRed: 0.21, green: 0.46, blue: 0.68, alpha: 1))
+        case "ipynb": return ("NB", NSColor(srgbRed: 0.84, green: 0.44, blue: 0.12, alpha: 1))
+        case "sh", "bash", "zsh": return ("SH", NSColor(srgbRed: 0.28, green: 0.33, blue: 0.38, alpha: 1))
+        case "tsv", "tab": return ("TSV", NSColor(srgbRed: 0.14, green: 0.55, blue: 0.33, alpha: 1))
+        case "csv": return ("CSV", NSColor(srgbRed: 0.16, green: 0.58, blue: 0.38, alpha: 1))
+        case "json": return ("JSN", NSColor(srgbRed: 0.45, green: 0.42, blue: 0.22, alpha: 1))
+        case "yaml", "yml": return ("YML", NSColor(srgbRed: 0.58, green: 0.32, blue: 0.44, alpha: 1))
+        default: return nil
+        }
+    }
+
+    /// 矢量绘制高分屏 macOS 折角文档 + 彩色标签小图标
+    private static func renderDocumentBadgeIcon(label: String, accent: NSColor, size: CGFloat) -> NSImage {
+        let img = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            let w = rect.width
+            let h = rect.height
+            let insetX = w * 0.14
+            let insetY = h * 0.06
+            let docRect = NSRect(x: insetX, y: insetY, width: w - insetX * 2, height: h - insetY * 2)
+            let fold = min(docRect.width, docRect.height) * 0.27
+            let radius = max(1.4, w * 0.08)
+
+            // 纸张主体路径（右上角折页）
+            let pagePath = NSBezierPath()
+            pagePath.move(to: NSPoint(x: docRect.minX + radius, y: docRect.minY))
+            pagePath.line(to: NSPoint(x: docRect.maxX - radius, y: docRect.minY))
+            pagePath.curve(
+                to: NSPoint(x: docRect.maxX, y: docRect.minY + radius),
+                controlPoint1: NSPoint(x: docRect.maxX, y: docRect.minY),
+                controlPoint2: NSPoint(x: docRect.maxX, y: docRect.minY)
+            )
+            pagePath.line(to: NSPoint(x: docRect.maxX, y: docRect.maxY - fold))
+            pagePath.line(to: NSPoint(x: docRect.maxX - fold, y: docRect.maxY))
+            pagePath.line(to: NSPoint(x: docRect.minX + radius, y: docRect.maxY))
+            pagePath.curve(
+                to: NSPoint(x: docRect.minX, y: docRect.maxY - radius),
+                controlPoint1: NSPoint(x: docRect.minX, y: docRect.maxY),
+                controlPoint2: NSPoint(x: docRect.minX, y: docRect.maxY)
+            )
+            pagePath.line(to: NSPoint(x: docRect.minX, y: docRect.minY + radius))
+            pagePath.curve(
+                to: NSPoint(x: docRect.minX + radius, y: docRect.minY),
+                controlPoint1: NSPoint(x: docRect.minX, y: docRect.minY),
+                controlPoint2: NSPoint(x: docRect.minX, y: docRect.minY)
+            )
+            pagePath.close()
+
+            NSColor(srgbRed: 0.985, green: 0.988, blue: 0.995, alpha: 1).setFill()
+            pagePath.fill()
+
+            NSColor.black.withAlphaComponent(0.18).setStroke()
+            pagePath.lineWidth = max(0.6, w * 0.035)
+            pagePath.stroke()
+
+            // 右上角折页三角形
+            let foldPath = NSBezierPath()
+            foldPath.move(to: NSPoint(x: docRect.maxX - fold, y: docRect.maxY))
+            foldPath.line(to: NSPoint(x: docRect.maxX - fold, y: docRect.maxY - fold))
+            foldPath.line(to: NSPoint(x: docRect.maxX, y: docRect.maxY - fold))
+            foldPath.close()
+            accent.withAlphaComponent(0.20).setFill()
+            foldPath.fill()
+
+            // 底部彩色扩展名胶囊
+            let pillH = docRect.height * 0.44
+            let pillRect = NSRect(
+                x: docRect.minX - w * 0.04,
+                y: docRect.minY + docRect.height * 0.14,
+                width: docRect.width + w * 0.08,
+                height: pillH
+            )
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: max(1.6, pillH * 0.28), yRadius: max(1.6, pillH * 0.28))
+            accent.setFill()
+            pillPath.fill()
+
+            // 标签文字
+            let fontScale: CGFloat = label.count >= 3 ? 0.56 : 0.66
+            let font = NSFont.systemFont(ofSize: max(5.2, pillH * fontScale), weight: .bold)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font,
+                .foregroundColor: NSColor.white
+            ]
+            let attrStr = NSAttributedString(string: label, attributes: attrs)
+            let textSize = attrStr.size()
+            let textOrigin = NSPoint(
+                x: pillRect.midX - textSize.width / 2,
+                y: pillRect.midY - textSize.height / 2 + (size <= 18 ? 0.2 : 0)
+            )
+            attrStr.draw(at: textOrigin)
+            return true
+        }
+        img.isTemplate = false
+        return img
     }
 
     /// 判断目录是否带有自定义图标（Icon\r、FinderInfo custom-icon 标志、macOS 26 图标 xattr）或属于系统特殊目录

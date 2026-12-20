@@ -127,6 +127,73 @@ public enum L10n {
         }
     }
 
+    public static func listRowDensityTitle(_ density: ListRowDensity, lang: AppLanguage) -> String {
+        switch density {
+        case .compact: return text("紧凑", "Compact", lang: lang)
+        case .standard: return text("标准", "Standard", lang: lang)
+        case .comfortable: return text("宽松", "Comfortable", lang: lang)
+        }
+    }
+
+    /// 精简右键菜单项名称（不附加冗余快捷键括号文案）
+    public static func contextMenuActionTitle(
+        _ action: FileContextMenuAction,
+        lang: AppLanguage,
+        editorApp: String? = nil,
+        terminalApp: String? = nil
+    ) -> String {
+        switch action {
+        case .copyPath: return text("复制路径", "Copy Path", lang: lang)
+        case .moveToTrash: return text("移到废纸篓", "Move to Trash", lang: lang)
+        case .open: return text("打开", "Open", lang: lang)
+        case .jumpToContainingFolder: return text("定位所在文件夹", "Jump to Containing Folder", lang: lang)
+        case .toggleExpandFolder: return text("展开 / 收起子目录", "Expand / Collapse Folder", lang: lang)
+        case .openInNewTab: return text("在新标签页中打开", "Open in New Tab", lang: lang)
+        case .openInOppositePane: return text("在对侧窗格中打开", "Open in Opposite Pane", lang: lang)
+        case .openInEditor:
+            if let editorApp {
+                return text("用 \(editorApp) 打开", "Open in \(editorApp)", lang: lang)
+            }
+            return text("在编辑器中打开", "Open in Editor", lang: lang)
+        case .quickLook: return text("快速预览", "Quick Look", lang: lang)
+        case .airDrop: return text("隔空投送", "AirDrop", lang: lang)
+        case .cut: return text("剪切", "Cut", lang: lang)
+        case .copy: return text("复制", "Copy", lang: lang)
+        case .paste: return text("粘贴", "Paste", lang: lang)
+        case .copyToOppositePane: return text("复制到对侧窗格", "Copy to Opposite Pane", lang: lang)
+        case .moveToOppositePane: return text("移动到对侧窗格", "Move to Opposite Pane", lang: lang)
+        case .rename: return text("重命名", "Rename", lang: lang)
+        case .batchRename: return text("批量重命名", "Batch Rename", lang: lang)
+        case .duplicate: return text("创建副本", "Duplicate", lang: lang)
+        case .createSymlink: return text("创建符号链接", "Create Symlink", lang: lang)
+        case .compress: return text("压缩", "Compress", lang: lang)
+        case .extractArchive: return text("解压", "Extract", lang: lang)
+        case .tags: return text("标签", "Tags", lang: lang)
+        case .calculateFolderSize: return text("计算文件夹大小", "Calculate Folder Size", lang: lang)
+        case .pinToQuickAccess: return text("固定到快速访问", "Pin to Quick Access", lang: lang)
+        case .morePathFormats: return text("更多路径格式", "More Path Formats", lang: lang)
+        case .openInTerminal:
+            if let terminalApp {
+                return text("在 \(terminalApp) 中打开", "Open in \(terminalApp)", lang: lang)
+            }
+            return text("在终端中打开", "Open in Terminal", lang: lang)
+        case .revealInFinder: return text("在访达中显示", "Reveal in Finder", lang: lang)
+        }
+    }
+
+    public static func contextMenuConditionHint(_ action: FileContextMenuAction, lang: AppLanguage) -> String? {
+        switch action {
+        case .jumpToContainingFolder: return text("仅搜索结果", "Search only", lang: lang)
+        case .toggleExpandFolder, .openInNewTab, .openInOppositePane, .calculateFolderSize, .pinToQuickAccess:
+            return text("仅文件夹", "Folders only", lang: lang)
+        case .paste: return text("剪贴板非空时", "When clipboard ready", lang: lang)
+        case .copyToOppositePane, .moveToOppositePane: return text("仅双栏模式", "Dual pane only", lang: lang)
+        case .batchRename: return text("多选时", "Multi-select", lang: lang)
+        case .extractArchive: return text("仅压缩包", "Archives only", lang: lang)
+        default: return nil
+        }
+    }
+
     public static func groupSectionTitle(_ raw: String, lang: AppLanguage) -> String {
         guard lang == .zhHans else { return raw }
         switch raw {
