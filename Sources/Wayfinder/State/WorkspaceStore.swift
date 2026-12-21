@@ -2409,11 +2409,11 @@ public final class WorkspaceStore: ObservableObject {
         let standardized = url.standardizedFileURL
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
-            showToast("Only folders can be pinned to Quick Access", isError: true)
+            showToast(t("仅支持将文件夹固定到快速访问", "Only folders can be pinned to Quick Access"), isError: true)
             return
         }
 
-        if let existingIdx = favorites.firstIndex(where: { $0.url == standardized }) {
+        if let existingIdx = favorites.firstIndex(where: { $0.url.standardizedFileURL.path == standardized.path }) {
             if let insertIndex {
                 let bounded = max(0, min(favorites.count - 1, insertIndex))
                 if existingIdx != bounded {
@@ -2422,7 +2422,7 @@ public final class WorkspaceStore: ObservableObject {
                     saveFavorites()
                 }
             } else {
-                showToast("Already in Quick Access")
+                showToast(t("「\(standardized.lastPathComponent)」已在快速访问中", "\"\(standardized.lastPathComponent)\" is already in Quick Access"))
             }
             return
         }
@@ -2440,7 +2440,7 @@ public final class WorkspaceStore: ObservableObject {
             favorites.append(item)
         }
         saveFavorites()
-        showToast("Pinned \"\(item.name)\" to Quick Access")
+        showToast(t("已固定「\(item.name)」到快速访问", "Pinned \"\(item.name)\" to Quick Access"))
     }
 
     public func moveFavorite(fromID: String, toID: String) {

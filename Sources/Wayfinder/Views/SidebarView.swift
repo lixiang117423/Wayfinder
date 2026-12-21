@@ -22,7 +22,6 @@ public func finderTagSwiftUIColor(_ index: Int) -> Color {
 /// 侧边栏主视图
 public struct SidebarView: View {
     @ObservedObject var store: WorkspaceStore
-    @State private var isFavoritesExpanded = true
     @State private var isRecentExpanded = false
     @State private var isVolumesExpanded = false
     @State private var isTagsExpanded = false
@@ -42,24 +41,43 @@ public struct SidebarView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                favoritesSection
-                if store.preferences.showSidebarRecentFolders && !store.recentFolders.isEmpty {
-                    recentSection
+        GeometryReader { geo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    favoritesSection
+                    if store.preferences.showSidebarRecentFolders && !store.recentFolders.isEmpty {
+                        recentSection
+                    }
+                    if store.preferences.showSidebarLocations {
+                        volumesSection
+                    }
+                    if store.preferences.showSidebarTags {
+                        tagsSection
+                    }
+                    if store.preferences.showSidebarFolderTree {
+                        folderTreeSection
+                    }
+                    Spacer(minLength: 40)
                 }
-                if store.preferences.showSidebarLocations {
-                    volumesSection
-                }
-                if store.preferences.showSidebarTags {
-                    tagsSection
-                }
-                if store.preferences.showSidebarFolderTree {
-                    folderTreeSection
-                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+                .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button(store.t("固定当前目录", "Pin Current Folder")) {
+                store.pinToFavorites(store.activeTab.currentURL)
+            }
+            Divider()
+            Button(store.t("恢复默认快速访问", "Reset Default Quick Access")) {
+                store.resetDefaultFavorites()
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            handleExternalURLsOnQuickAccess(urls: urls, insertAt: store.favorites.count, fallbackFolder: nil)
+        } isTargeted: { targeted in
+            isQuickAccessDropTargeted = targeted
         }
         .liquidGlassScrollEdge(enabled: store.isLiquidGlassEnabled)
         .background {
@@ -76,26 +94,8 @@ public struct SidebarView: View {
     // MARK: - 快速访问 (Quick Access)
 
     private var favoritesSection: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            sectionHeader(title: store.t("快速访问", "Quick Access"), isExpanded: $isFavoritesExpanded)
-                .contextMenu {
-                    Button(store.t("固定当前目录", "Pin Current Folder")) {
-                        store.pinToFavorites(store.activeTab.currentURL)
-                    }
-                    Divider()
-                    Button(store.t("恢复默认快速访问", "Reset Default Quick Access")) {
-                        store.resetDefaultFavorites()
-                    }
-                }
-                .dropDestination(for: URL.self) { urls, _ in
-                    handleExternalURLsOnQuickAccess(urls: urls, insertAt: 0, fallbackFolder: nil)
-                } isTargeted: { targeted in
-                    isQuickAccessDropTargeted = targeted
-                }
-
-            if isFavoritesExpanded {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(Array(store.favorites.enumerated()), id: \.element.id) { index, fav in
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(store.favorites.enumerated()), id: \.element.id) { index, fav in
                         QuickAccessRowView(
                             fav: fav,
                             displayTitle: L10n.favoriteDisplayName(fav, lang: store.lang),
@@ -180,26 +180,51 @@ public struct SidebarView: View {
                         }
                     }
 
-                    // 底部追加拖放区（方便拖到末尾排序或从窗格拖入文件夹固定）
-                    Color.clear
-                        .frame(maxWidth: .infinity, minHeight: 8, maxHeight: 8)
-                        .contentShape(Rectangle())
-                        .onDrop(
-                            of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
-                            delegate: QuickAccessEndDropDelegate(
-                                store: store,
-                                draggingFavoriteID: $draggingFavoriteID,
-                                onExternalDrop: { providers in
-                                    loadURLsAndHandleQuickAccess(
-                                        providers: providers,
-                                        insertAt: store.favorites.count,
-                                        fallbackFolder: nil
-                                    )
-                                }
+                    // 底部追加拖放区（方便拖到末尾排序或从窗格/访达直接拖入文件夹固定）
+                    Group {
+                        if isQuickAccessDropTargeted {
+                            HStack(spacing: 6) {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text(store.t("松手固定到快速访问", "Drop to Pin to Quick Access"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(Color.accentColor)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.12))
                             )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color.accentColor.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            )
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onDrop(
+                        of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
+                        delegate: QuickAccessEndDropDelegate(
+                            store: store,
+                            draggingFavoriteID: $draggingFavoriteID,
+                            onExternalDrop: { providers in
+                                loadURLsAndHandleQuickAccess(
+                                    providers: providers,
+                                    insertAt: store.favorites.count,
+                                    fallbackFolder: nil
+                                )
+                            }
                         )
-                }
-            }
+                    )
+                    .dropDestination(for: URL.self) { urls, _ in
+                        handleExternalURLsOnQuickAccess(urls: urls, insertAt: store.favorites.count, fallbackFolder: nil)
+                    } isTargeted: { targeted in
+                        isQuickAccessDropTargeted = targeted
+                    }
         }
         .padding(.vertical, 2)
         .background(
@@ -225,9 +250,13 @@ public struct SidebarView: View {
         let isOption = NSEvent.modifierFlags.contains(.option)
         let folders = resolved.filter { url in
             var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else {
+                return false
+            }
+            let isPackage = (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) ?? false
+            return !isPackage
         }
-        if folders.count == resolved.count {
+        if !folders.isEmpty && folders.count == resolved.count {
             for (offset, folderURL) in folders.enumerated() {
                 withAnimation(.easeInOut(duration: 0.15)) {
                     store.pinToFavorites(folderURL, at: index + offset)
@@ -237,8 +266,10 @@ public struct SidebarView: View {
         } else if let dest = fallbackFolder {
             store.handleDroppedURLs(resolved, into: dest, copy: isOption)
             return true
+        } else {
+            store.showToast(store.t("仅支持将文件夹拖入固定到快速访问", "Only folders can be pinned to Quick Access"), isError: true)
+            return false
         }
-        return false
     }
 
     private func loadURLsAndHandleQuickAccess(
@@ -246,8 +277,15 @@ public struct SidebarView: View {
         insertAt index: Int,
         fallbackFolder: URL?
     ) -> Bool {
+        // 若为应用内窗格发起的拖拽，直接复用精确 URL 列表，彻底规避 NSItemProvider 解码兼容问题
+        if !store.activeDragURLs.isEmpty {
+            let internalURLs = store.activeDragURLs
+            return handleExternalURLsOnQuickAccess(urls: internalURLs, insertAt: index, fallbackFolder: fallbackFolder)
+        }
+
         let matching = providers.filter {
-            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            $0.canLoadObject(ofClass: NSURL.self)
+                || $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
                 || $0.hasItemConformingToTypeIdentifier(UTType.url.identifier)
         }
         guard !matching.isEmpty else { return false }
@@ -257,16 +295,27 @@ public struct SidebarView: View {
         var urls: [URL] = []
 
         for provider in matching {
-            let typeID = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
-                ? UTType.fileURL.identifier
-                : UTType.url.identifier
             group.enter()
-            provider.loadItem(forTypeIdentifier: typeID, options: nil) { item, _ in
-                defer { group.leave() }
-                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
-                    lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
-                } else if let url = item as? URL {
-                    lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
+            if provider.canLoadObject(ofClass: NSURL.self) {
+                _ = provider.loadObject(ofClass: NSURL.self) { obj, _ in
+                    defer { group.leave() }
+                    if let nsURL = obj as? NSURL, let url = nsURL as URL? {
+                        lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
+                    }
+                }
+            } else {
+                let typeID = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                    ? UTType.fileURL.identifier
+                    : UTType.url.identifier
+                provider.loadItem(forTypeIdentifier: typeID, options: nil) { item, _ in
+                    defer { group.leave() }
+                    if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                        lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
+                    } else if let url = item as? URL {
+                        lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
+                    } else if let str = item as? String, let url = URL(string: str) {
+                        lock.lock(); urls.append(url.standardizedFileURL); lock.unlock()
+                    }
                 }
             }
         }
@@ -623,7 +672,14 @@ private struct QuickAccessRowDropDelegate: DropDelegate {
         if draggingFavoriteID != nil {
             return DropProposal(operation: .move)
         }
-        if info.hasItemsConforming(to: [.fileURL, .url]) {
+        if info.hasItemsConforming(to: [.fileURL, .url]) || !store.activeDragURLs.isEmpty {
+            let draggingFoldersOnly = !store.activeDragURLs.isEmpty && store.activeDragURLs.allSatisfy { url in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+            }
+            if draggingFoldersOnly {
+                return DropProposal(operation: .copy)
+            }
             let isOption = NSEvent.modifierFlags.contains(.option)
             return DropProposal(operation: isOption ? .copy : .move)
         }

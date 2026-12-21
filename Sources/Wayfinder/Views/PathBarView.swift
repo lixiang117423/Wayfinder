@@ -371,6 +371,7 @@ private struct BreadcrumbSegmentView: View {
         }
         .buttonStyle(.plain)
         .layoutPriority(isLast ? 1 : 0)
+        .draggable(url)
         .dropDestination(for: URL.self) { urls, _ in
             guard !urls.isEmpty else { return false }
             let isOption = NSEvent.modifierFlags.contains(.option)

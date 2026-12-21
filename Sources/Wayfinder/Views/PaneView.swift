@@ -610,6 +610,50 @@ private struct TabContentView: View {
                 )
             }
 
+            HStack(spacing: 1) {
+                Button {
+                    store.activatePane(pane.side)
+                    store.isShowingNewFolderSheet = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 24)
+                }
+                .buttonStyle(.plain)
+                .help(store.t("新建文件夹 (Cmd+Shift+N)", "New Folder (Cmd+Shift+N)"))
+
+                Menu {
+                    ForEach(NewFileTemplate.allCases, id: \.self) { template in
+                        Button(L10n.templateTitle(template, lang: store.lang)) {
+                            store.activatePane(pane.side)
+                            store.createNewFile(template: template)
+                        }
+                    }
+                } label: {
+                    Image(systemName: "doc.badge.plus")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 24)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 24, height: 24)
+                .help(store.t("新建文件", "New File"))
+
+                Button {
+                    store.activatePane(pane.side)
+                    tab.reload()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .chromeHoverCircle(size: 24)
+                }
+                .buttonStyle(.plain)
+                .help(store.t("刷新当前目录 (Cmd+R)", "Refresh Folder (Cmd+R)"))
+            }
+
             HStack(spacing: 4) {
                 Image(systemName: tab.isSearching ? "hourglass" : "magnifyingglass")
                     .font(.system(size: 11))
@@ -618,7 +662,7 @@ private struct TabContentView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($isSearchFocused)
-                    .frame(minWidth: 88, idealWidth: 128, maxWidth: 176)
+                    .frame(width: (isSearchFocused || !tab.filterQuery.isEmpty) ? 124 : 76)
                     .onExitCommand {
                         tab.filterQuery = ""
                         tab.quickFilter = .all
@@ -682,7 +726,7 @@ private struct TabContentView: View {
                 .fixedSize()
                 .help(store.t("切换搜索范围（当前目录 / 子目录 fd / 聚焦 / 全盘 / Raycast）", "Search Scope (Current / Subfolders fd / Spotlight / Whole Mac / Raycast)"))
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .frame(height: 28)
             .background(
                 Capsule()
@@ -693,6 +737,7 @@ private struct TabContentView: View {
                     .stroke(isSearchFocused ? Color.accentColor : Color.clear, lineWidth: 1.4)
                     .allowsHitTesting(false)
             )
+            .animation(.easeInOut(duration: 0.15), value: isSearchFocused)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)

@@ -48,10 +48,10 @@ public enum L10n {
 
     public static func searchPlaceholder(_ scope: SearchScope, lang: AppLanguage) -> String {
         switch scope {
-        case .currentFolder: return text("模糊筛选当前目录...", "Fuzzy filter folder...", lang: lang)
-        case .subfolders: return text("极速搜索子目录 (支持多词/缩写)...", "Fast subfolder search...", lang: lang)
-        case .spotlightLocal: return text("当前目录聚焦搜索...", "Spotlight in folder...", lang: lang)
-        case .spotlightGlobal: return text("全盘搜索整个 Mac (类 Raycast)...", "Search entire Mac...", lang: lang)
+        case .currentFolder: return text("筛选...", "Filter...", lang: lang)
+        case .subfolders: return text("搜子目录...", "Subfolders...", lang: lang)
+        case .spotlightLocal: return text("聚焦当前...", "Spotlight...", lang: lang)
+        case .spotlightGlobal: return text("全盘搜索...", "Whole Mac...", lang: lang)
         }
     }
 

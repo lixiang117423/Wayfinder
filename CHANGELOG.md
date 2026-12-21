@@ -25,6 +25,9 @@ All notable changes to **Wayfinder** are documented in this file.
 - One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
 
 ### Changed
+- Compacted each pane's search box at the trailing end of the pane bar (narrower idle width with smooth expansion on focus and concise placeholders) and placed per-pane quick action buttons (`新建文件夹`, `新建文件`, `刷新`) before the search bar in `PaneView.swift`.
+- Removed the "快速访问" (Quick Access) header title and collapse toggle from `SidebarView.swift` so Quick Access items render cleanly at the top of the sidebar, while preserving blank-area context menu actions (`固定当前目录` / `恢复默认快速访问`).
+- Improved drag-to-pin on the Quick Access sidebar (`SidebarView.swift`, `PathBarView.swift`, `WorkspaceStore.swift`): expanded the drop target across the entire sidebar & empty space below Quick Access using native `.dropDestination(for: URL.self)`, fixed SwiftUI `.draggable(URL)` decoding on Quick Access rows with `activeDragURLs` + `NSURL` loading, added a clear `松手固定到快速访问` visual drop banner and `+` cursor, and made breadcrumb segments draggable to Quick Access.
 - Added dual-pane focus-follows-mouse (`AppPreferences.focusFollowsMouse`, enabled by default with toggle in Settings `Cmd+,`): moving the cursor into the left or right pane automatically activates it for keyboard shortcuts, toolbar actions, and Quick Look without requiring an extra click, while safely ignoring drag-and-drop, text input, modals, and background windows.
 - Customizable & decluttered right-click context menu (`FileContextMenuAction` + `ContextMenuOrderEditorView`):
   - Removed redundant parenthetical shortcut suffixes across file and background context menus (e.g., `"复制"` instead of `"复制 (Cmd+C)"`, `"重命名"`, `"复制路径"`, `"移到废纸篓"`).
