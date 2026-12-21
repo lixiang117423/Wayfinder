@@ -367,11 +367,19 @@ public final class FileSystemService: @unchecked Sendable {
         }
     }
 
-    /// 预检测复制/移动中会出现的同名冲突项（使用 lstat，悬空符号链接也按冲突识别）
+    /// 判断源条目父目录与目标目录是否为同一目录（仅解析目录侧符号链接，不解引用源条目自身；按 `.path` 比较以忽略尾部斜杠差异）
+    private func isSameParentDirectory(_ source: URL, as directoryURL: URL) -> Bool {
+        let srcParent = source.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path
+        let dstDir = directoryURL.standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        return srcParent == dstDir
+    }
+
+    /// 预检测复制/移动中会出现的同名冲突项（使用 lstat，悬空符号链接也按冲突识别；同目录复制按原生访达自动生成副本，不报自冲突）
     public func detectConflict(source: URL, destinationDirectory: URL, isMove: Bool) -> FileConflict? {
         let src = source.standardizedFileURL
-        let dst = destinationDirectory.standardizedFileURL.appendingPathComponent(src.lastPathComponent)
-        if isMove && src == dst { return nil }
+        let dstDir = destinationDirectory.standardizedFileURL
+        if isSameParentDirectory(src, as: dstDir) { return nil }
+        let dst = dstDir.appendingPathComponent(src.lastPathComponent)
         guard SystemIntegrationService.pathExistsNoFollow(dst) else { return nil }
 
         let srcItem = makeFileItem(at: src)
@@ -404,6 +412,52 @@ public final class FileSystemService: @unchecked Sendable {
             let candidateName = ext.isEmpty
                 ? "\(stem) (\(counter))"
                 : "\(stem) (\(counter)).\(ext)"
+            let candidateURL = directoryURL.appendingPathComponent(candidateName)
+            if !SystemIntegrationService.pathExistsNoFollow(candidateURL) {
+                return candidateURL
+            }
+            counter += 1
+        }
+    }
+
+    /// 参考原生访达，为同目录复制/创建副本生成带 `_副本` 后缀的不冲突目标 URL（不破坏普通文件夹名中的 `.`，若已有 `_副本`/`_副本2` 则递增编号）
+    public func duplicateDestinationURL(
+        for sourceURL: URL,
+        in directoryURL: URL,
+        suffix: String = "_副本"
+    ) -> URL {
+        let sourceName = sourceURL.lastPathComponent
+        var st = stat()
+        let isRealDir = (lstat(sourceURL.path, &st) == 0) && ((st.st_mode & S_IFMT) == S_IFDIR)
+        let isPackage = isRealDir && ((try? sourceURL.resourceValues(forKeys: [.isPackageKey]).isPackage) == true)
+        let hasExtension = !(isRealDir && !isPackage)
+
+        let ext = hasExtension ? (sourceName as NSString).pathExtension : ""
+        let rawStem = ext.isEmpty
+            ? sourceName
+            : (sourceName as NSString).deletingPathExtension
+
+        let baseStem: String
+        if let range = rawStem.range(of: "\(NSRegularExpression.escapedPattern(for: suffix))\\d*$", options: .regularExpression),
+           range.lowerBound > rawStem.startIndex {
+            baseStem = String(rawStem[..<range.lowerBound])
+        } else {
+            baseStem = rawStem
+        }
+
+        let firstCandidateName = ext.isEmpty
+            ? "\(baseStem)\(suffix)"
+            : "\(baseStem)\(suffix).\(ext)"
+        let firstURL = directoryURL.appendingPathComponent(firstCandidateName)
+        if !SystemIntegrationService.pathExistsNoFollow(firstURL) {
+            return firstURL
+        }
+
+        var counter = 2
+        while true {
+            let candidateName = ext.isEmpty
+                ? "\(baseStem)\(suffix)\(counter)"
+                : "\(baseStem)\(suffix)\(counter).\(ext)"
             let candidateURL = directoryURL.appendingPathComponent(candidateName)
             if !SystemIntegrationService.pathExistsNoFollow(candidateURL) {
                 return candidateURL
@@ -466,6 +520,12 @@ public final class FileSystemService: @unchecked Sendable {
             throw WayfinderError.cannotMoveIntoSelf(src.lastPathComponent)
         }
 
+        if isSameParentDirectory(src, as: validDest) {
+            let target = duplicateDestinationURL(for: src, in: validDest).standardizedFileURL
+            try SystemIntegrationService.cloneOrCopyItem(from: src, to: target, cancelFlag: cancelFlag)
+            return SingleTransferResult(destinationURL: target)
+        }
+
         let directTarget = validDest.appendingPathComponent(src.lastPathComponent).standardizedFileURL
         if SystemIntegrationService.pathExistsNoFollow(directTarget) {
             switch resolution {
@@ -476,11 +536,6 @@ public final class FileSystemService: @unchecked Sendable {
                 try SystemIntegrationService.cloneOrCopyItem(from: src, to: target, cancelFlag: cancelFlag)
                 return SingleTransferResult(destinationURL: target)
             case .replace:
-                if directTarget == src {
-                    let target = uniqueDestinationURL(for: src.lastPathComponent, in: validDest).standardizedFileURL
-                    try SystemIntegrationService.cloneOrCopyItem(from: src, to: target, cancelFlag: cancelFlag)
-                    return SingleTransferResult(destinationURL: target)
-                }
                 if isURL(src, insideOrEqualTo: directTarget) {
                     throw WayfinderError.cannotMoveIntoSelf(src.lastPathComponent)
                 }
@@ -563,7 +618,7 @@ public final class FileSystemService: @unchecked Sendable {
     ) throws -> SingleTransferResult {
         let validDest = try validateDirectory(destinationDirectory)
         let src = source.standardizedFileURL
-        if src.deletingLastPathComponent().standardizedFileURL == validDest {
+        if isSameParentDirectory(src, as: validDest) {
             return SingleTransferResult(destinationURL: src)
         }
         if isURL(validDest, insideOrEqualTo: src) {
@@ -689,19 +744,14 @@ public final class FileSystemService: @unchecked Sendable {
         return moved
     }
 
-    /// 同目录批量复制副本（部分失败不丢弃已成功副本）
+    /// 同目录批量复制副本（部分失败不丢弃已成功副本，自动追加 `_副本` 后缀）
     public func duplicateItemsBatch(_ sourceURLs: [URL]) -> BatchOperationResult<URL> {
         var succeeded: [URL] = []
         var failed: [FailedTransferItem] = []
         for source in sourceURLs.map(\.standardizedFileURL) {
             do {
                 let parent = source.deletingLastPathComponent()
-                let ext = source.pathExtension
-                let stem = ext.isEmpty
-                    ? source.lastPathComponent
-                    : (source.lastPathComponent as NSString).deletingPathExtension
-                let suggested = ext.isEmpty ? "\(stem) copy" : "\(stem) copy.\(ext)"
-                let target = uniqueDestinationURL(for: suggested, in: parent).standardizedFileURL
+                let target = duplicateDestinationURL(for: source, in: parent).standardizedFileURL
                 try SystemIntegrationService.cloneOrCopyItem(from: source, to: target)
                 succeeded.append(target)
             } catch {
@@ -711,17 +761,12 @@ public final class FileSystemService: @unchecked Sendable {
         return BatchOperationResult(succeeded: succeeded, failed: failed)
     }
 
-    /// 同目录复制副本（兼容旧签名）
+    /// 同目录复制副本（兼容旧签名，自动追加 `_副本` 后缀）
     public func duplicateItems(_ sourceURLs: [URL]) throws -> [URL] {
         var created: [URL] = []
         for source in sourceURLs.map(\.standardizedFileURL) {
             let parent = source.deletingLastPathComponent()
-            let ext = source.pathExtension
-            let stem = ext.isEmpty
-                ? source.lastPathComponent
-                : (source.lastPathComponent as NSString).deletingPathExtension
-            let suggested = ext.isEmpty ? "\(stem) copy" : "\(stem) copy.\(ext)"
-            let target = uniqueDestinationURL(for: suggested, in: parent).standardizedFileURL
+            let target = duplicateDestinationURL(for: source, in: parent).standardizedFileURL
             try SystemIntegrationService.cloneOrCopyItem(from: source, to: target)
             created.append(target)
         }

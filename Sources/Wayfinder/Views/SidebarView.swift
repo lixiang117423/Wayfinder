@@ -28,8 +28,11 @@ public struct SidebarView: View {
     @State private var isTreeExpanded = false
 
     @State private var draggingFavoriteID: String? = nil
+    @State private var draggingGroupID: String? = nil
     @State private var highlightedDropID: String? = nil
+    @State private var highlightedGroupDropID: String? = nil
     @State private var isQuickAccessDropTargeted = false
+    @State private var isUngroupedDropTargeted = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var glassActive: Bool {
@@ -59,15 +62,31 @@ public struct SidebarView: View {
                     }
                     Spacer(minLength: 40)
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 10)
                 .frame(minWidth: geo.size.width, minHeight: geo.size.height, alignment: .topLeading)
             }
         }
         .contentShape(Rectangle())
         .contextMenu {
+            Button(store.t("新建分组...", "New Group...")) {
+                store.openNewFavoriteGroupSheet()
+            }
             Button(store.t("固定当前目录", "Pin Current Folder")) {
                 store.pinToFavorites(store.activeTab.currentURL)
+            }
+            if !store.favoriteGroups.isEmpty {
+                Divider()
+                Button(store.t("全部展开分组", "Expand All Groups")) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.setAllFavoriteGroupsCollapsed(false)
+                    }
+                }
+                Button(store.t("全部折叠分组", "Collapse All Groups")) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.setAllFavoriteGroupsCollapsed(true)
+                    }
+                }
             }
             Divider()
             Button(store.t("恢复默认快速访问", "Reset Default Quick Access")) {
@@ -75,7 +94,7 @@ public struct SidebarView: View {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            handleExternalURLsOnQuickAccess(urls: urls, insertAt: store.favorites.count, fallbackFolder: nil)
+            handleExternalURLsOnQuickAccess(urls: urls, insertAt: nil, targetGroupID: nil, fallbackFolder: nil)
         } isTargeted: { targeted in
             isQuickAccessDropTargeted = targeted
         }
@@ -94,137 +113,99 @@ public struct SidebarView: View {
     // MARK: - 快速访问 (Quick Access)
 
     private var favoritesSection: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(store.favorites.enumerated()), id: \.element.id) { index, fav in
-                        QuickAccessRowView(
-                            fav: fav,
-                            displayTitle: L10n.favoriteDisplayName(fav, lang: store.lang),
-                            isSelected: store.activeTab.currentURL.standardizedFileURL.path == fav.url.standardizedFileURL.path,
-                            isBeingDragged: draggingFavoriteID == fav.id,
-                            isDropHighlight: highlightedDropID == fav.id,
-                            onTap: {
-                                draggingFavoriteID = nil
-                                highlightedDropID = nil
-                                QuickLookCoordinator.shared.claimFocus()
-                                store.navigateActiveTab(to: fav.url)
-                            }
-                        )
-                        .onDrag {
-                            draggingFavoriteID = fav.id
-                            return NSItemProvider(object: "wayfinder-fav::\(fav.id)" as NSString)
-                        }
-                        .onDrop(
-                            of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
-                            delegate: QuickAccessRowDropDelegate(
-                                targetFavorite: fav,
-                                targetIndex: index,
-                                store: store,
-                                draggingFavoriteID: $draggingFavoriteID,
-                                highlightedDropID: $highlightedDropID,
-                                onExternalDrop: { providers in
-                                    loadURLsAndHandleQuickAccess(
-                                        providers: providers,
-                                        insertAt: index,
-                                        fallbackFolder: fav.url
-                                    )
-                                }
-                            )
-                        )
-                        .contextMenu {
-                            Button(store.t("复制路径", "Copy Path")) { store.copyPath(fav.url) }
-                            Button(store.t("重命名 / 外观...", "Rename & Color...")) {
-                                store.renameFavoriteTarget = fav
-                            }
-                            Menu(store.t("设置文件夹颜色", "Set Folder Color")) {
-                                ForEach(FavoriteColor.allCases) { colorOption in
-                                    Button {
-                                        store.setFavoriteColor(fav, color: colorOption)
-                                    } label: {
-                                        Label {
-                                            Text(
-                                                fav.iconColor == colorOption
-                                                    ? "\(colorOption.displayTitle(lang: store.lang)) ✓"
-                                                    : colorOption.displayTitle(lang: store.lang)
-                                            )
-                                        } icon: {
-                                            Image(nsImage: colorOption.menuSwatchImage)
-                                        }
-                                    }
-                                }
-                            }
-                            Divider()
-                            Button(store.t("在新标签页中打开", "Open in New Tab")) { store.openInNewTab(fav.url) }
-                            Button(store.t("在右侧窗格中打开", "Open in Right Pane")) { store.openInNewTab(fav.url, side: .right) }
-                            Divider()
-                            if index > 0 {
-                                Button(store.t("上移一位", "Move Up")) {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        store.moveFavorite(fromID: fav.id, toID: store.favorites[index - 1].id)
-                                    }
-                                }
-                            }
-                            if index < store.favorites.count - 1 {
-                                Button(store.t("下移一位", "Move Down")) {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        store.moveFavorite(fromID: fav.id, toID: store.favorites[index + 1].id)
-                                    }
-                                }
-                            }
-                            Divider()
-                            Button(store.t("从快速访问移除", "Remove from Quick Access"), role: .destructive) {
-                                store.removeFavorite(fav)
-                            }
-                            Button(store.t("恢复默认快速访问", "Reset Default Quick Access")) {
-                                store.resetDefaultFavorites()
-                            }
-                        }
-                    }
+        let ungrouped = store.ungroupedFavorites
+        return VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(ungrouped.enumerated()), id: \.element.id) { localIdx, fav in
+                favoriteRowView(fav: fav, localIndex: localIdx, sectionItems: ungrouped)
+            }
 
-                    // 底部追加拖放区（方便拖到末尾排序或从窗格/访达直接拖入文件夹固定）
-                    Group {
-                        if isQuickAccessDropTargeted {
-                            HStack(spacing: 6) {
-                                Image(systemName: "pin.fill")
-                                    .font(.system(size: 10.5, weight: .semibold))
-                                Text(store.t("松手固定到快速访问", "Drop to Pin to Quick Access"))
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(Color.accentColor)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.accentColor.opacity(0.12))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.accentColor.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                            )
-                        } else {
-                            Color.clear
-                                .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onDrop(
-                        of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
-                        delegate: QuickAccessEndDropDelegate(
-                            store: store,
-                            draggingFavoriteID: $draggingFavoriteID,
-                            onExternalDrop: { providers in
-                                loadURLsAndHandleQuickAccess(
-                                    providers: providers,
-                                    insertAt: store.favorites.count,
-                                    fallbackFolder: nil
-                                )
-                            }
-                        )
+            if ungrouped.isEmpty && draggingFavoriteID != nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.to.line")
+                        .font(.system(size: 10, weight: .semibold))
+                    Text(store.t("松手移出分组（置顶）", "Drop to Ungroup (Top Level)"))
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(Color.accentColor)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color.accentColor.opacity(isUngroupedDropTargeted ? 0.18 : 0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.accentColor.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                )
+                .onDrop(
+                    of: [.utf8PlainText, .plainText, .text],
+                    delegate: UngroupedZoneDropDelegate(
+                        store: store,
+                        draggingFavoriteID: $draggingFavoriteID,
+                        isTargeted: $isUngroupedDropTargeted
                     )
-                    .dropDestination(for: URL.self) { urls, _ in
-                        handleExternalURLsOnQuickAccess(urls: urls, insertAt: store.favorites.count, fallbackFolder: nil)
-                    } isTargeted: { targeted in
-                        isQuickAccessDropTargeted = targeted
+                )
+            }
+
+            ForEach(Array(store.favoriteGroups.enumerated()), id: \.element.id) { groupIdx, group in
+                favoriteGroupSection(group: group, groupIndex: groupIdx)
+            }
+
+            // 底部轻量「新建分组」入口（独立子视图隔离悬停状态，避免整栏重绘）
+            NewFavoriteGroupButtonView(
+                title: store.t("新建分组", "New Group"),
+                helpText: store.t("新建快速访问分组以折叠整理侧边栏文件夹", "Create a collapsible Quick Access group"),
+                topPadding: store.favoriteGroups.isEmpty ? 4 : 8,
+                onTap: { store.openNewFavoriteGroupSheet() }
+            )
+
+            // 底部追加拖放区（方便拖到末尾排序或从窗格/访达直接拖入文件夹固定）
+            Group {
+                if isQuickAccessDropTargeted {
+                    HStack(spacing: 6) {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(store.t("松手固定到快速访问", "Drop to Pin to Quick Access"))
+                            .font(.system(size: 11.5, weight: .medium))
                     }
+                    .foregroundStyle(Color.accentColor)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.12))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.accentColor.opacity(0.65), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    )
+                } else {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
+                }
+            }
+            .contentShape(Rectangle())
+            .onDrop(
+                of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
+                delegate: QuickAccessEndDropDelegate(
+                    store: store,
+                    draggingFavoriteID: $draggingFavoriteID,
+                    draggingGroupID: $draggingGroupID,
+                    onExternalDrop: { providers in
+                        loadURLsAndHandleQuickAccess(
+                            providers: providers,
+                            insertAt: nil,
+                            targetGroupID: nil,
+                            fallbackFolder: nil
+                        )
+                    }
+                )
+            )
+            .dropDestination(for: URL.self) { urls, _ in
+                handleExternalURLsOnQuickAccess(urls: urls, insertAt: nil, targetGroupID: nil, fallbackFolder: nil)
+            } isTargeted: { targeted in
+                isQuickAccessDropTargeted = targeted
+            }
         }
         .padding(.vertical, 2)
         .background(
@@ -233,18 +214,314 @@ public struct SidebarView: View {
         )
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             draggingFavoriteID = nil
+            draggingGroupID = nil
             highlightedDropID = nil
+            highlightedGroupDropID = nil
+            isUngroupedDropTargeted = false
         }
         .onChange(of: store.favorites) { _, _ in
-            // 排序完成后若鼠标已松开则自动清理高亮状态
             if NSEvent.pressedMouseButtons == 0 {
                 draggingFavoriteID = nil
                 highlightedDropID = nil
+                highlightedGroupDropID = nil
+                isUngroupedDropTargeted = false
+            }
+        }
+        .onChange(of: store.favoriteGroups) { _, _ in
+            if NSEvent.pressedMouseButtons == 0 {
+                draggingGroupID = nil
+                highlightedGroupDropID = nil
             }
         }
     }
 
-    private func handleExternalURLsOnQuickAccess(urls: [URL], insertAt index: Int, fallbackFolder: URL?) -> Bool {
+    @ViewBuilder
+    private func favoriteGroupSection(group: FavoriteGroup, groupIndex: Int) -> some View {
+        let members = store.favorites(inGroup: group.id)
+        VStack(alignment: .leading, spacing: 2) {
+            FavoriteGroupHeaderView(
+                group: group,
+                itemCount: members.count,
+                isBeingDragged: draggingGroupID == group.id,
+                isDropHighlight: highlightedGroupDropID == group.id,
+                pinHelpText: store.t("将当前目录固定到此分组", "Pin Current Folder to This Group"),
+                onToggleCollapse: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.toggleFavoriteGroupCollapsed(group)
+                    }
+                },
+                onPinCurrentFolder: {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        store.pinToFavorites(store.activeTab.currentURL, groupID: group.id)
+                    }
+                }
+            )
+            .onDrag {
+                draggingFavoriteID = nil
+                draggingGroupID = group.id
+                return NSItemProvider(object: "wayfinder-group::\(group.id)" as NSString)
+            }
+            .onDrop(
+                of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
+                delegate: FavoriteGroupDropDelegate(
+                    targetGroup: group,
+                    store: store,
+                    draggingFavoriteID: $draggingFavoriteID,
+                    draggingGroupID: $draggingGroupID,
+                    highlightedGroupDropID: $highlightedGroupDropID,
+                    onExternalDrop: { providers in
+                        loadURLsAndHandleQuickAccess(
+                            providers: providers,
+                            insertAt: nil,
+                            targetGroupID: group.id,
+                            fallbackFolder: nil
+                        )
+                    }
+                )
+            )
+            .contextMenu {
+                Button(store.t("将当前目录固定到此分组", "Pin Current Folder to Group")) {
+                    store.pinToFavorites(store.activeTab.currentURL, groupID: group.id)
+                }
+                Button(store.t("重命名 / 颜色...", "Rename & Color...")) {
+                    store.openEditFavoriteGroupSheet(group)
+                }
+                Menu(store.t("设置分组颜色", "Set Group Color")) {
+                    ForEach(FavoriteColor.allCases) { colorOption in
+                        Button {
+                            store.setFavoriteGroupColor(group, color: colorOption)
+                        } label: {
+                            Label {
+                                Text(
+                                    group.color == colorOption
+                                        ? "\(colorOption.displayTitle(lang: store.lang)) ✓"
+                                        : colorOption.displayTitle(lang: store.lang)
+                                )
+                            } icon: {
+                                Image(nsImage: colorOption.menuSwatchImage)
+                            }
+                        }
+                    }
+                }
+                if store.favoriteGroups.count > 1 {
+                    Divider()
+                    if groupIndex > 0 {
+                        Button(store.t("上移分组", "Move Group Up")) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                store.moveFavoriteGroup(fromID: group.id, toID: store.favoriteGroups[groupIndex - 1].id)
+                            }
+                        }
+                    }
+                    if groupIndex < store.favoriteGroups.count - 1 {
+                        Button(store.t("下移分组", "Move Group Down")) {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                store.moveFavoriteGroup(fromID: group.id, toID: store.favoriteGroups[groupIndex + 1].id)
+                            }
+                        }
+                    }
+                    Button(store.t("全部展开分组", "Expand All Groups")) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.setAllFavoriteGroupsCollapsed(false)
+                        }
+                    }
+                    Button(store.t("全部折叠分组", "Collapse All Groups")) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            store.setAllFavoriteGroupsCollapsed(true)
+                        }
+                    }
+                }
+                Divider()
+                Button(store.t("删除分组（保留其中快捷项）", "Delete Group (Keep Shortcuts)"), role: .destructive) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        store.deleteFavoriteGroup(group)
+                    }
+                }
+            }
+
+            if !group.isCollapsed {
+                if members.isEmpty {
+                    Text(store.t("拖拽快捷项或文件夹到此分组", "Drag shortcuts or folders here"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 20)
+                        .padding(.trailing, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(highlightedGroupDropID == group.id ? Color.accentColor.opacity(0.14) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                        .onDrop(
+                            of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
+                            delegate: FavoriteGroupDropDelegate(
+                                targetGroup: group,
+                                store: store,
+                                draggingFavoriteID: $draggingFavoriteID,
+                                draggingGroupID: $draggingGroupID,
+                                highlightedGroupDropID: $highlightedGroupDropID,
+                                onExternalDrop: { providers in
+                                    loadURLsAndHandleQuickAccess(
+                                        providers: providers,
+                                        insertAt: nil,
+                                        targetGroupID: group.id,
+                                        fallbackFolder: nil
+                                    )
+                                }
+                            )
+                        )
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(members.enumerated()), id: \.element.id) { localIdx, fav in
+                            favoriteRowView(fav: fav, localIndex: localIdx, sectionItems: members)
+                        }
+                    }
+                    .padding(.leading, 6)
+                    .dropDestination(for: URL.self) { urls, _ in
+                        handleExternalURLsOnQuickAccess(urls: urls, insertAt: nil, targetGroupID: group.id, fallbackFolder: nil)
+                    } isTargeted: { targeted in
+                        if targeted {
+                            highlightedGroupDropID = group.id
+                        } else if highlightedGroupDropID == group.id {
+                            highlightedGroupDropID = nil
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    @ViewBuilder
+    private func favoriteRowView(fav: FavoriteLocation, localIndex: Int, sectionItems: [FavoriteLocation]) -> some View {
+        let globalIndex = store.favorites.firstIndex(where: { $0.id == fav.id }) ?? store.favorites.count
+        QuickAccessRowView(
+            fav: fav,
+            displayTitle: L10n.favoriteDisplayName(fav, lang: store.lang),
+            isSelected: store.activeTab.currentURL.standardizedFileURL.path == fav.url.standardizedFileURL.path,
+            isBeingDragged: draggingFavoriteID == fav.id,
+            isDropHighlight: highlightedDropID == fav.id,
+            onTap: {
+                draggingFavoriteID = nil
+                draggingGroupID = nil
+                highlightedDropID = nil
+                highlightedGroupDropID = nil
+                QuickLookCoordinator.shared.claimFocus()
+                store.navigateActiveTab(to: fav.url)
+            }
+        )
+        .onDrag {
+            draggingGroupID = nil
+            draggingFavoriteID = fav.id
+            return NSItemProvider(object: "wayfinder-fav::\(fav.id)" as NSString)
+        }
+        .onDrop(
+            of: [.utf8PlainText, .plainText, .text, .fileURL, .url],
+            delegate: QuickAccessRowDropDelegate(
+                targetFavorite: fav,
+                targetIndex: globalIndex,
+                store: store,
+                draggingFavoriteID: $draggingFavoriteID,
+                highlightedDropID: $highlightedDropID,
+                onExternalDrop: { providers in
+                    loadURLsAndHandleQuickAccess(
+                        providers: providers,
+                        insertAt: globalIndex,
+                        targetGroupID: fav.groupID,
+                        fallbackFolder: fav.url
+                    )
+                }
+            )
+        )
+        .contextMenu {
+            Button(store.t("复制路径", "Copy Path")) { store.copyPath(fav.url) }
+            Button(store.t("重命名 / 外观...", "Rename & Color...")) {
+                store.renameFavoriteTarget = fav
+            }
+            Menu(store.t("设置文件夹颜色", "Set Folder Color")) {
+                ForEach(FavoriteColor.allCases) { colorOption in
+                    Button {
+                        store.setFavoriteColor(fav, color: colorOption)
+                    } label: {
+                        Label {
+                            Text(
+                                fav.iconColor == colorOption
+                                    ? "\(colorOption.displayTitle(lang: store.lang)) ✓"
+                                    : colorOption.displayTitle(lang: store.lang)
+                            )
+                        } icon: {
+                            Image(nsImage: colorOption.menuSwatchImage)
+                        }
+                    }
+                }
+            }
+            Menu(store.t("移动到分组", "Move to Group")) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        store.moveFavorite(fromID: fav.id, toGroupID: nil)
+                    }
+                } label: {
+                    Text(
+                        fav.groupID == nil
+                            ? "\(store.t("未分组（顶层）", "Ungrouped (Top Level)")) ✓"
+                            : store.t("未分组（顶层）", "Ungrouped (Top Level)")
+                    )
+                }
+                if !store.favoriteGroups.isEmpty {
+                    Divider()
+                    ForEach(store.favoriteGroups) { group in
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                store.moveFavorite(fromID: fav.id, toGroupID: group.id)
+                            }
+                        } label: {
+                            Label {
+                                Text(fav.groupID == group.id ? "\(group.name) ✓" : group.name)
+                            } icon: {
+                                Image(nsImage: group.color.menuSwatchImage)
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button(store.t("新建分组并移入...", "New Group with This Item...")) {
+                    store.openNewFavoriteGroupSheet(initialMemberFavoriteID: fav.id)
+                }
+            }
+            Divider()
+            Button(store.t("在新标签页中打开", "Open in New Tab")) { store.openInNewTab(fav.url) }
+            Button(store.t("在右侧窗格中打开", "Open in Right Pane")) { store.openInNewTab(fav.url, side: .right) }
+            Divider()
+            if localIndex > 0 {
+                Button(store.t("上移一位", "Move Up")) {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        store.moveFavorite(fromID: fav.id, toID: sectionItems[localIndex - 1].id)
+                    }
+                }
+            }
+            if localIndex < sectionItems.count - 1 {
+                Button(store.t("下移一位", "Move Down")) {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        store.moveFavorite(fromID: fav.id, toID: sectionItems[localIndex + 1].id)
+                    }
+                }
+            }
+            Divider()
+            Button(store.t("从快速访问移除", "Remove from Quick Access"), role: .destructive) {
+                store.removeFavorite(fav)
+            }
+            Button(store.t("恢复默认快速访问", "Reset Default Quick Access")) {
+                store.resetDefaultFavorites()
+            }
+        }
+    }
+
+    private func handleExternalURLsOnQuickAccess(
+        urls: [URL],
+        insertAt index: Int?,
+        targetGroupID: String?,
+        fallbackFolder: URL?
+    ) -> Bool {
         let resolved = store.resolveDroppedURLs(urls)
         guard !resolved.isEmpty else { return false }
         let isOption = NSEvent.modifierFlags.contains(.option)
@@ -259,7 +536,11 @@ public struct SidebarView: View {
         if !folders.isEmpty && folders.count == resolved.count {
             for (offset, folderURL) in folders.enumerated() {
                 withAnimation(.easeInOut(duration: 0.15)) {
-                    store.pinToFavorites(folderURL, at: index + offset)
+                    store.pinToFavorites(
+                        folderURL,
+                        at: index.map { $0 + offset },
+                        groupID: targetGroupID
+                    )
                 }
             }
             return true
@@ -274,13 +555,19 @@ public struct SidebarView: View {
 
     private func loadURLsAndHandleQuickAccess(
         providers: [NSItemProvider],
-        insertAt index: Int,
+        insertAt index: Int?,
+        targetGroupID: String?,
         fallbackFolder: URL?
     ) -> Bool {
         // 若为应用内窗格发起的拖拽，直接复用精确 URL 列表，彻底规避 NSItemProvider 解码兼容问题
         if !store.activeDragURLs.isEmpty {
             let internalURLs = store.activeDragURLs
-            return handleExternalURLsOnQuickAccess(urls: internalURLs, insertAt: index, fallbackFolder: fallbackFolder)
+            return handleExternalURLsOnQuickAccess(
+                urls: internalURLs,
+                insertAt: index,
+                targetGroupID: targetGroupID,
+                fallbackFolder: fallbackFolder
+            )
         }
 
         let matching = providers.filter {
@@ -321,7 +608,12 @@ public struct SidebarView: View {
         }
 
         group.notify(queue: .main) {
-            _ = handleExternalURLsOnQuickAccess(urls: urls, insertAt: index, fallbackFolder: fallbackFolder)
+            _ = handleExternalURLsOnQuickAccess(
+                urls: urls,
+                insertAt: index,
+                targetGroupID: targetGroupID,
+                fallbackFolder: fallbackFolder
+            )
         }
         return true
     }
@@ -563,7 +855,7 @@ private struct QuickAccessRowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 7) {
             Image(systemName: resolvedIconName)
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundStyle(resolvedIconColor)
@@ -572,15 +864,10 @@ private struct QuickAccessRowView: View {
                 .font(.system(size: 13))
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 4)
-            if isHovered {
-                Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .frame(height: 26)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(
@@ -598,7 +885,9 @@ private struct QuickAccessRowView: View {
         )
         .contentShape(Rectangle())
         .onHover { hovering in
-            isHovered = hovering
+            if isHovered != hovering {
+                isHovered = hovering
+            }
         }
         .onTapGesture {
             onTap()
@@ -607,14 +896,230 @@ private struct QuickAccessRowView: View {
     }
 }
 
+/// 底部轻量「新建分组」独立视图（隔离悬停状态，避免触发布局重算）
+private struct NewFavoriteGroupButtonView: View {
+    let title: String
+    let helpText: String
+    let topPadding: CGFloat
+    let onTap: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 6) {
+                Image(systemName: "plus")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 12))
+                Spacer(minLength: 4)
+            }
+            .foregroundStyle(isHovered ? Color.primary.opacity(0.85) : Color.secondary.opacity(0.75))
+            .padding(.horizontal, 8)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? Color.primary.opacity(0.05) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.top, topPadding)
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+        .help(helpText)
+    }
+}
+
+/// 快速访问分组标题行（固定 28pt 行高与固定 18×18 右侧槽位，14pt 加粗标题，悬停零高度跳动）
+private struct FavoriteGroupHeaderView: View {
+    let group: FavoriteGroup
+    let itemCount: Int
+    let isBeingDragged: Bool
+    let isDropHighlight: Bool
+    let pinHelpText: String
+    let onToggleCollapse: () -> Void
+    let onPinCurrentFolder: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: group.isCollapsed ? "chevron.right" : "chevron.down")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 13)
+
+            if let color = group.color.swiftUIColor {
+                Circle()
+                    .fill(color)
+                    .frame(width: 8, height: 8)
+            }
+
+            Text(group.name)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(group.color.swiftUIColor ?? Color.primary.opacity(0.92))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            ZStack {
+                if itemCount > 0 {
+                    Text("\(itemCount)")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                        .opacity(isHovered ? 0 : 1)
+                }
+
+                Button {
+                    onPinCurrentFolder()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .help(pinHelpText)
+            }
+            .frame(width: 18, height: 18)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(
+                    isDropHighlight
+                        ? Color.accentColor.opacity(0.18)
+                        : (isHovered ? Color.primary.opacity(0.045) : Color.clear)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(
+                    isDropHighlight || isBeingDragged ? Color.accentColor.opacity(0.8) : Color.clear,
+                    lineWidth: 1.2
+                )
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+        .onTapGesture {
+            onToggleCollapse()
+        }
+    }
+}
+
+/// 分组标题与空分组拖放委托（支持组间排序、拖入快捷项归组、外部文件夹直接固定进组）
+private struct FavoriteGroupDropDelegate: DropDelegate {
+    let targetGroup: FavoriteGroup
+    let store: WorkspaceStore
+    @Binding var draggingFavoriteID: String?
+    @Binding var draggingGroupID: String?
+    @Binding var highlightedGroupDropID: String?
+    let onExternalDrop: ([NSItemProvider]) -> Bool
+
+    func dropEntered(info: DropInfo) {
+        if let draggingGID = draggingGroupID {
+            if draggingGID != targetGroup.id {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    store.moveFavoriteGroup(fromID: draggingGID, toID: targetGroup.id)
+                }
+            }
+        } else if draggingFavoriteID != nil || info.hasItemsConforming(to: [.fileURL, .url]) || !store.activeDragURLs.isEmpty {
+            highlightedGroupDropID = targetGroup.id
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        if highlightedGroupDropID == targetGroup.id {
+            highlightedGroupDropID = nil
+        }
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        if draggingGroupID != nil || draggingFavoriteID != nil {
+            return DropProposal(operation: .move)
+        }
+        if info.hasItemsConforming(to: [.fileURL, .url]) || !store.activeDragURLs.isEmpty {
+            return DropProposal(operation: .copy)
+        }
+        return DropProposal(operation: .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        highlightedGroupDropID = nil
+        if draggingGroupID != nil {
+            draggingGroupID = nil
+            store.saveFavoriteGroups()
+            return true
+        }
+        if let draggingID = draggingFavoriteID {
+            draggingFavoriteID = nil
+            withAnimation(.easeInOut(duration: 0.15)) {
+                store.moveFavorite(fromID: draggingID, toGroupID: targetGroup.id)
+            }
+            return true
+        }
+        let providers = info.itemProviders(for: [.fileURL, .url])
+        return onExternalDrop(providers)
+    }
+}
+
+/// 顶层未分组释放区委托（当全部快捷项均已分组时，支持拖出分组回到顶层）
+private struct UngroupedZoneDropDelegate: DropDelegate {
+    let store: WorkspaceStore
+    @Binding var draggingFavoriteID: String?
+    @Binding var isTargeted: Bool
+
+    func dropEntered(info: DropInfo) {
+        if draggingFavoriteID != nil {
+            isTargeted = true
+        }
+    }
+
+    func dropExited(info: DropInfo) {
+        isTargeted = false
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        draggingFavoriteID != nil ? DropProposal(operation: .move) : DropProposal(operation: .forbidden)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        isTargeted = false
+        guard let draggingID = draggingFavoriteID else { return false }
+        draggingFavoriteID = nil
+        withAnimation(.easeInOut(duration: 0.15)) {
+            store.moveFavorite(fromID: draggingID, toGroupID: nil)
+        }
+        return true
+    }
+}
+
 /// 快速访问底部追加拖放委托
 private struct QuickAccessEndDropDelegate: DropDelegate {
     let store: WorkspaceStore
     @Binding var draggingFavoriteID: String?
+    @Binding var draggingGroupID: String?
     let onExternalDrop: ([NSItemProvider]) -> Bool
 
     func dropEntered(info: DropInfo) {
-        if let draggingID = draggingFavoriteID {
+        if let draggingGID = draggingGroupID {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                store.moveFavoriteGroupToEnd(fromID: draggingGID)
+            }
+        } else if let draggingID = draggingFavoriteID, store.favoriteGroups.isEmpty {
             withAnimation(.easeInOut(duration: 0.15)) {
                 store.moveFavoriteToEnd(fromID: draggingID)
             }
@@ -622,19 +1127,26 @@ private struct QuickAccessEndDropDelegate: DropDelegate {
     }
 
     func dropUpdated(info: DropInfo) -> DropProposal? {
-        if draggingFavoriteID != nil {
+        if draggingGroupID != nil || draggingFavoriteID != nil {
             return DropProposal(operation: .move)
         }
-        if info.hasItemsConforming(to: [.fileURL, .url]) {
+        if info.hasItemsConforming(to: [.fileURL, .url]) || !store.activeDragURLs.isEmpty {
             return DropProposal(operation: .copy)
         }
         return DropProposal(operation: .forbidden)
     }
 
     func performDrop(info: DropInfo) -> Bool {
-        if draggingFavoriteID != nil {
+        if draggingGroupID != nil {
+            draggingGroupID = nil
+            store.saveFavoriteGroups()
+            return true
+        }
+        if let draggingID = draggingFavoriteID {
             draggingFavoriteID = nil
-            store.saveFavorites()
+            withAnimation(.easeInOut(duration: 0.15)) {
+                store.moveFavorite(fromID: draggingID, toGroupID: nil)
+            }
             return true
         }
         return onExternalDrop(info.itemProviders(for: [.fileURL, .url]))

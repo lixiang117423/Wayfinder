@@ -120,6 +120,10 @@ public final class UndoStack: @unchecked Sendable {
         case .move(let pairs, let replaced):
             var restored: [(fromURL: URL, toURL: URL)] = []
             for pair in pairs.reversed() {
+                if pair.fromURL.standardizedFileURL.path == pair.toURL.standardizedFileURL.path {
+                    restored.append(pair)
+                    continue
+                }
                 guard SystemIntegrationService.pathExistsNoFollow(pair.toURL) else {
                     throw WayfinderError.operationFailed("Cannot undo move: \"\(pair.toURL.lastPathComponent)\" was moved or deleted externally.")
                 }
@@ -238,6 +242,10 @@ public final class UndoStack: @unchecked Sendable {
             }
             var movedPairs: [(fromURL: URL, toURL: URL)] = []
             for pair in pairs {
+                if pair.fromURL.standardizedFileURL.path == pair.toURL.standardizedFileURL.path {
+                    movedPairs.append(pair)
+                    continue
+                }
                 guard SystemIntegrationService.pathExistsNoFollow(pair.fromURL) else {
                     throw WayfinderError.operationFailed("Cannot redo move: \"\(pair.fromURL.lastPathComponent)\" is missing.")
                 }

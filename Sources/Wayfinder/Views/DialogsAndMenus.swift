@@ -53,7 +53,9 @@ private struct SmartSelectTextField: NSViewRepresentable {
         }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if commandSelector == #selector(NSResponder.insertNewline(_:))
+                || commandSelector == #selector(NSResponder.insertLineBreak(_:))
+                || commandSelector == #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)) {
                 parent.onCommit()
                 return true
             }
@@ -121,23 +123,37 @@ public struct RenameSheetView: View {
     }
 }
 
-/// 快速访问快捷项自定义重命名与颜色弹窗（仅改侧边栏别名与图标颜色，不改动磁盘真实目录名）
+/// 快速访问快捷项自定义重命名、颜色与分组弹窗（仅改侧边栏别名、图标颜色与所属分组，不改动磁盘真实目录名）
 public struct RenameFavoriteSheetView: View {
     let favorite: FavoriteLocation
+    let groups: [FavoriteGroup]
     let lang: AppLanguage
-    let onCommit: (String, FavoriteColor) -> Void
+    let onCommit: (String, FavoriteColor, String?) -> Void
     let onCancel: () -> Void
 
     @State private var draftName: String
     @State private var selectedColor: FavoriteColor
+    @State private var selectedGroupID: String
 
-    public init(favorite: FavoriteLocation, lang: AppLanguage, onCommit: @escaping (String, FavoriteColor) -> Void, onCancel: @escaping () -> Void) {
+    public init(
+        favorite: FavoriteLocation,
+        groups: [FavoriteGroup] = [],
+        lang: AppLanguage,
+        onCommit: @escaping (String, FavoriteColor, String?) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
         self.favorite = favorite
+        self.groups = groups
         self.lang = lang
         self.onCommit = onCommit
         self.onCancel = onCancel
         self._draftName = State(initialValue: L10n.favoriteDisplayName(favorite, lang: lang))
         self._selectedColor = State(initialValue: favorite.iconColor)
+        self._selectedGroupID = State(initialValue: favorite.groupID ?? "")
+    }
+
+    private var resolvedGroupID: String? {
+        selectedGroupID.isEmpty ? nil : selectedGroupID
     }
 
     public var body: some View {
@@ -161,7 +177,7 @@ public struct RenameFavoriteSheetView: View {
             SmartSelectTextField(
                 text: $draftName,
                 selectStemOnly: false,
-                onCommit: { onCommit(draftName, selectedColor) },
+                onCommit: { onCommit(draftName, selectedColor, resolvedGroupID) },
                 onCancel: onCancel
             )
             .frame(height: 24)
@@ -206,20 +222,147 @@ public struct RenameFavoriteSheetView: View {
                 }
             }
 
-            Text(L10n.text("仅修改侧边栏快速访问的显示名称与颜色，不会重命名磁盘上的实际文件夹。", "Only changes the sidebar alias and color; the real folder on disk is untouched.", lang: lang))
+            if !groups.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L10n.text("所属分组", "Group", lang: lang))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Picker("", selection: $selectedGroupID) {
+                        Text(L10n.text("未分组（顶层）", "Ungrouped (Top Level)", lang: lang)).tag("")
+                        ForEach(groups) { group in
+                            Text(group.name).tag(group.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                }
+            }
+
+            Text(L10n.text("仅修改侧边栏快速访问的显示名称、颜色与分组，不会重命名磁盘上的实际文件夹。", "Only changes the sidebar alias, color, and group; the real folder on disk is untouched.", lang: lang))
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
             HStack {
                 Spacer()
                 Button(L10n.text("取消", "Cancel", lang: lang), action: onCancel).keyboardShortcut(.cancelAction)
-                Button(L10n.text("保存", "Save", lang: lang)) { onCommit(draftName, selectedColor) }
+                Button(L10n.text("保存", "Save", lang: lang)) { onCommit(draftName, selectedColor, resolvedGroupID) }
                     .keyboardShortcut(.defaultAction)
                     .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(20)
         .frame(width: 450)
+    }
+}
+
+/// 快速访问分组新建 / 编辑弹窗
+public struct FavoriteGroupSheetView: View {
+    let editingGroup: FavoriteGroup?
+    let lang: AppLanguage
+    let onCommit: (String, FavoriteColor) -> Void
+    let onCancel: () -> Void
+
+    @State private var draftName: String
+    @State private var selectedColor: FavoriteColor
+
+    public init(
+        editingGroup: FavoriteGroup?,
+        lang: AppLanguage,
+        onCommit: @escaping (String, FavoriteColor) -> Void,
+        onCancel: @escaping () -> Void
+    ) {
+        self.editingGroup = editingGroup
+        self.lang = lang
+        self.onCommit = onCommit
+        self.onCancel = onCancel
+        self._draftName = State(initialValue: editingGroup?.name ?? "")
+        self._selectedColor = State(initialValue: editingGroup?.color ?? .default)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.gearshape")
+                    .font(.system(size: 20))
+                    .foregroundStyle(selectedColor.swiftUIColor ?? Color.accentColor)
+                    .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        editingGroup == nil
+                            ? L10n.text("新建快速访问分组", "New Quick Access Group", lang: lang)
+                            : L10n.text("编辑快速访问分组", "Edit Quick Access Group", lang: lang)
+                    )
+                    .font(.system(size: 14, weight: .semibold))
+                    Text(L10n.text("用于折叠收纳侧边栏快捷文件夹，不会改动磁盘目录结构。", "Organize pinned sidebar folders into collapsible groups without changing disk paths.", lang: lang))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            SmartSelectTextField(
+                text: $draftName,
+                selectStemOnly: false,
+                onCommit: { onCommit(draftName, selectedColor) },
+                onCancel: onCancel
+            )
+            .frame(height: 24)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.text("分组标识颜色", "Group Accent Color", lang: lang))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 10) {
+                    ForEach(FavoriteColor.allCases) { option in
+                        let active = (selectedColor == option)
+                        Button {
+                            selectedColor = option
+                        } label: {
+                            ZStack {
+                                if let c = option.swiftUIColor {
+                                    Circle()
+                                        .fill(c)
+                                        .frame(width: 18, height: 18)
+                                } else {
+                                    Circle()
+                                        .strokeBorder(Color.secondary.opacity(0.6), lineWidth: 1.5)
+                                        .background(Circle().fill(Color.secondary.opacity(0.12)))
+                                        .frame(width: 18, height: 18)
+                                        .overlay(
+                                            Image(systemName: "slash.circle")
+                                                .font(.system(size: 10))
+                                                .foregroundStyle(.secondary)
+                                        )
+                                }
+                                if active {
+                                    Circle()
+                                        .stroke(Color.primary, lineWidth: 2)
+                                        .frame(width: 24, height: 24)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help(option.displayTitle(lang: lang))
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button(L10n.text("取消", "Cancel", lang: lang), action: onCancel).keyboardShortcut(.cancelAction)
+                Button(
+                    editingGroup == nil
+                        ? L10n.text("创建", "Create", lang: lang)
+                        : L10n.text("保存", "Save", lang: lang)
+                ) {
+                    onCommit(draftName, selectedColor)
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
     }
 }
 

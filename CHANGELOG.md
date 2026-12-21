@@ -5,6 +5,7 @@ All notable changes to **Wayfinder** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- Collapsible Quick Access sidebar groups (`FavoriteGroup` + `FavoriteLocation.groupID`, `FavoriteGroupSheetView`, `SidebarView`): create, rename, color-code (11-color palette with bold colored group titles), expand/collapse (persistent across restarts), and drag-to-reorder groups; folders and shortcuts dragged or moved into a colored group automatically inherit the group's color; move items via right-click `移动到分组` / `新建分组并移入...` or `Rename & Color...`; deleting a group safely keeps all shortcuts at top level without touching disk files, with full backwards compatibility for existing saved Quick Access items.
 - Data-safety hardening & async transfer engine:
   - Upgraded cross-volume move integrity verification (`CrossVolumeVerificationMode`: Standard size + mtime + recursive directory item/byte summary, plus optional Strict streaming SHA-256 mode in Settings for NAS transfers); source is never removed if verification fails.
   - Moved batch copy/move queue off `@MainActor` with live transfer speed (`MB/s`), per-task Cancel, failed-items listing, and 1-click Retry Failed in the status bar task panel.
@@ -25,6 +26,8 @@ All notable changes to **Wayfinder** are documented in this file.
 - One-click Raycast File Search handoff (`Cmd+Shift+F` and search bar button via official `raycast://extensions/raycast/file-search/search-files` deeplink when Raycast is installed).
 
 ### Changed
+- Same-directory copy (`Cmd+C`/`Cmd+V`, Option-drag, `F5`) and `Duplicate` (`Cmd+D`) now follow native Finder behavior by skipping self-conflict dialogs and automatically appending `_副本` / `_副本2` / `_副本3` suffixes (preserving dots in regular folder names and incrementing existing `_副本` suffixes cleanly).
+- Fixed external keyboard numpad Enter (`keyCode == 76`, `\u{03}`), function keys (`F2`/`F5`/`F6`/`Delete`), and arrow navigation shortcuts by filtering `NSEvent.modifierFlags` to `[.command, .option, .control, .shift]` (excluding `.numericPad`, `.function`, and `.capsLock`), and supporting numpad Enter confirmation inside rename/new-folder dialogs.
 - Compacted each pane's search box at the trailing end of the pane bar (narrower idle width with smooth expansion on focus and concise placeholders) and placed per-pane quick action buttons (`新建文件夹`, `新建文件`, `刷新`) before the search bar in `PaneView.swift`.
 - Removed the "快速访问" (Quick Access) header title and collapse toggle from `SidebarView.swift` so Quick Access items render cleanly at the top of the sidebar, while preserving blank-area context menu actions (`固定当前目录` / `恢复默认快速访问`).
 - Improved drag-to-pin on the Quick Access sidebar (`SidebarView.swift`, `PathBarView.swift`, `WorkspaceStore.swift`): expanded the drop target across the entire sidebar & empty space below Quick Access using native `.dropDestination(for: URL.self)`, fixed SwiftUI `.draggable(URL)` decoding on Quick Access rows with `activeDragURLs` + `NSURL` loading, added a clear `松手固定到快速访问` visual drop banner and `+` cursor, and made breadcrumb segments draggable to Quick Access.

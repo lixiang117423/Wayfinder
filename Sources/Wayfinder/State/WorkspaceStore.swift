@@ -114,7 +114,51 @@ public enum FavoriteColor: String, CaseIterable, Codable, Sendable, Identifiable
     }
 }
 
-/// 侧边栏收藏项（支持自由排序、自定义显示别名与图标颜色，不改变磁盘实际目录名）
+/// 侧边栏快速访问分组（支持自定义名称、颜色、折叠状态与拖拽排序）
+public struct FavoriteGroup: Identifiable, Hashable, Codable {
+    public let id: String
+    public var name: String
+    public var color: FavoriteColor
+    public var isCollapsed: Bool
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        color: FavoriteColor = .default,
+        isCollapsed: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.color = color
+        self.isCollapsed = isCollapsed
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, color, isCollapsed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        self.name = try container.decode(String.self, forKey: .name)
+        self.color = try container.decodeIfPresent(FavoriteColor.self, forKey: .color) ?? .default
+        self.isCollapsed = try container.decodeIfPresent(Bool.self, forKey: .isCollapsed) ?? false
+    }
+}
+
+/// 新建或编辑快速访问分组的弹窗上下文
+public struct FavoriteGroupEditorContext: Identifiable {
+    public let id = UUID()
+    public let editingGroup: FavoriteGroup?
+    public let initialMemberFavoriteID: String?
+
+    public init(editingGroup: FavoriteGroup? = nil, initialMemberFavoriteID: String? = nil) {
+        self.editingGroup = editingGroup
+        self.initialMemberFavoriteID = initialMemberFavoriteID
+    }
+}
+
+/// 侧边栏收藏项（支持自由排序、自定义显示别名、图标颜色与所属分组，不改变磁盘实际目录名）
 public struct FavoriteLocation: Identifiable, Hashable, Codable {
     public var id: String { url.standardizedFileURL.path }
     public var name: String
@@ -123,6 +167,7 @@ public struct FavoriteLocation: Identifiable, Hashable, Codable {
     public let isCustom: Bool
     public var hasCustomName: Bool
     public var iconColor: FavoriteColor
+    public var groupID: String?
 
     public init(
         name: String,
@@ -130,7 +175,8 @@ public struct FavoriteLocation: Identifiable, Hashable, Codable {
         systemImage: String,
         isCustom: Bool = false,
         hasCustomName: Bool = false,
-        iconColor: FavoriteColor = .default
+        iconColor: FavoriteColor = .default,
+        groupID: String? = nil
     ) {
         self.name = name
         self.url = url.standardizedFileURL
@@ -138,10 +184,11 @@ public struct FavoriteLocation: Identifiable, Hashable, Codable {
         self.isCustom = isCustom
         self.hasCustomName = hasCustomName
         self.iconColor = iconColor
+        self.groupID = groupID
     }
 
     enum CodingKeys: String, CodingKey {
-        case name, url, systemImage, isCustom, hasCustomName, iconColor
+        case name, url, systemImage, isCustom, hasCustomName, iconColor, groupID
     }
 
     public init(from decoder: Decoder) throws {
@@ -152,6 +199,7 @@ public struct FavoriteLocation: Identifiable, Hashable, Codable {
         self.isCustom = try container.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
         self.hasCustomName = try container.decodeIfPresent(Bool.self, forKey: .hasCustomName) ?? false
         self.iconColor = try container.decodeIfPresent(FavoriteColor.self, forKey: .iconColor) ?? .default
+        self.groupID = try container.decodeIfPresent(String.self, forKey: .groupID)
     }
 }
 
@@ -1098,6 +1146,7 @@ public final class WorkspaceStore: ObservableObject {
 
     @Published public var clipboard: FileClipboard? = nil
     @Published public var favorites: [FavoriteLocation] = []
+    @Published public var favoriteGroups: [FavoriteGroup] = []
     @Published public var recentFolders: [URL] = []
     @Published public var pathHistory: [String] = []
     @Published public var volumes: [VolumeInfo] = []
@@ -1107,6 +1156,7 @@ public final class WorkspaceStore: ObservableObject {
 
     @Published public var renameTarget: FileItem? = nil
     @Published public var renameFavoriteTarget: FavoriteLocation? = nil
+    @Published public var favoriteGroupEditor: FavoriteGroupEditorContext? = nil
     @Published public var batchRenameItems: [FileItem]? = nil
     @Published public var pendingConflict: PendingConflictContext? = nil
     @Published public var isShowingNewFolderSheet: Bool = false
@@ -1160,6 +1210,7 @@ public final class WorkspaceStore: ObservableObject {
 
     private let customFavoritesKey = "wayfinder.customFavorites.v1"
     private let orderedFavoritesKey = "wayfinder.favorites.v2"
+    private let favoriteGroupsKey = "wayfinder.favoriteGroups.v1"
     private let preferencesKey = "wayfinder.preferences.v1"
     private let sessionKey = "wayfinder.session.v1"
     private let recentFoldersKey = "wayfinder.recentFolders.v1"
@@ -1449,6 +1500,7 @@ public final class WorkspaceStore: ObservableObject {
               !(keyWindow.firstResponder is NSTextView),
               renameTarget == nil,
               renameFavoriteTarget == nil,
+              favoriteGroupEditor == nil,
               batchRenameItems == nil,
               pendingConflict == nil,
               !isShowingNewFolderSheet,
@@ -1748,10 +1800,11 @@ public final class WorkspaceStore: ObservableObject {
     public func handleDroppedURLs(_ urls: [URL], into destination: URL, copy: Bool = false) {
         let resolved = resolveDroppedURLs(urls)
         let destStd = destination.standardizedFileURL
-        // 同目录非复制拖放视为无操作
+        let destPath = destStd.resolvingSymlinksInPath().standardizedFileURL.path
+        // 同目录非复制拖放视为无操作（按 .path 比较以避免 deletingLastPathComponent 尾部斜杠差异）
         let effective = copy
             ? resolved
-            : resolved.filter { $0.deletingLastPathComponent().standardizedFileURL != destStd }
+            : resolved.filter { $0.standardizedFileURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path != destPath }
         guard !effective.isEmpty else { return }
         transferItems(effective, to: destStd, isMove: !copy, clearClipboardOnFinish: false)
     }
@@ -1918,7 +1971,7 @@ public final class WorkspaceStore: ObservableObject {
                 }
                 if let url = transferResult.destinationURL {
                     if isMove {
-                        if url != src.standardizedFileURL {
+                        if url.standardizedFileURL.path != src.standardizedFileURL.path {
                             nextBatch.movedPairs.append((fromURL: src.standardizedFileURL, toURL: url))
                         }
                     } else {
@@ -2405,7 +2458,23 @@ public final class WorkspaceStore: ObservableObject {
         return leftPane.activeTab.availableSpace == rightPane.activeTab.availableSpace
     }
 
-    public func pinToFavorites(_ url: URL, at insertIndex: Int? = nil) {
+    public var ungroupedFavorites: [FavoriteLocation] {
+        favorites.filter { $0.groupID == nil }
+    }
+
+    public func favorites(inGroup groupID: String) -> [FavoriteLocation] {
+        favorites.filter { $0.groupID == groupID }
+    }
+
+    private func favoriteGroupColor(for groupID: String?) -> FavoriteColor {
+        guard let groupID,
+              let group = favoriteGroups.first(where: { $0.id == groupID }) else {
+            return .default
+        }
+        return group.color
+    }
+
+    public func pinToFavorites(_ url: URL, at insertIndex: Int? = nil, groupID: String? = nil) {
         let standardized = url.standardizedFileURL
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: standardized.path, isDirectory: &isDir), isDir.boolValue else {
@@ -2413,13 +2482,43 @@ public final class WorkspaceStore: ObservableObject {
             return
         }
 
+        let validGroupID: String? = {
+            guard let gid = groupID, favoriteGroups.contains(where: { $0.id == gid }) else { return nil }
+            return gid
+        }()
+        let targetGroupColor = favoriteGroupColor(for: validGroupID)
+
         if let existingIdx = favorites.firstIndex(where: { $0.url.standardizedFileURL.path == standardized.path }) {
-            if let insertIndex {
-                let bounded = max(0, min(favorites.count - 1, insertIndex))
-                if existingIdx != bounded {
-                    let existing = favorites.remove(at: existingIdx)
+            let groupChanged = favorites[existingIdx].groupID != validGroupID && (groupID != nil || insertIndex != nil)
+            if insertIndex != nil || groupChanged {
+                var existing = favorites.remove(at: existingIdx)
+                if groupID != nil || insertIndex != nil {
+                    existing.groupID = validGroupID
+                    if groupChanged && validGroupID != nil && targetGroupColor != .default {
+                        existing.iconColor = targetGroupColor
+                    }
+                }
+                if let insertIndex {
+                    let bounded = max(0, min(favorites.count, insertIndex))
                     favorites.insert(existing, at: bounded)
-                    saveFavorites()
+                } else if let validGroupID, let lastInGroup = favorites.lastIndex(where: { $0.groupID == validGroupID }) {
+                    favorites.insert(existing, at: lastInGroup + 1)
+                } else {
+                    favorites.append(existing)
+                }
+                if let validGroupID,
+                   let gIdx = favoriteGroups.firstIndex(where: { $0.id == validGroupID }),
+                   favoriteGroups[gIdx].isCollapsed {
+                    favoriteGroups[gIdx].isCollapsed = false
+                    saveFavoriteGroups()
+                }
+                saveFavorites()
+                if groupChanged {
+                    if let validGroupID, let groupName = favoriteGroups.first(where: { $0.id == validGroupID })?.name {
+                        showToast(t("已将「\(existing.name)」移入分组「\(groupName)」", "Moved \"\(existing.name)\" to group \"\(groupName)\""))
+                    } else {
+                        showToast(t("已将「\(existing.name)」移至顶层（未分组）", "Moved \"\(existing.name)\" to top level"))
+                    }
                 }
             } else {
                 showToast(t("「\(standardized.lastPathComponent)」已在快速访问中", "\"\(standardized.lastPathComponent)\" is already in Quick Access"))
@@ -2431,36 +2530,107 @@ public final class WorkspaceStore: ObservableObject {
             name: standardized.lastPathComponent.isEmpty ? "/" : standardized.lastPathComponent,
             url: standardized,
             systemImage: "folder",
-            isCustom: true
+            isCustom: true,
+            iconColor: targetGroupColor,
+            groupID: validGroupID
         )
         if let insertIndex {
             let bounded = max(0, min(favorites.count, insertIndex))
             favorites.insert(item, at: bounded)
+        } else if let validGroupID, let lastInGroup = favorites.lastIndex(where: { $0.groupID == validGroupID }) {
+            favorites.insert(item, at: lastInGroup + 1)
         } else {
             favorites.append(item)
         }
+        if let validGroupID,
+           let gIdx = favoriteGroups.firstIndex(where: { $0.id == validGroupID }),
+           favoriteGroups[gIdx].isCollapsed {
+            favoriteGroups[gIdx].isCollapsed = false
+            saveFavoriteGroups()
+        }
         saveFavorites()
-        showToast(t("已固定「\(item.name)」到快速访问", "Pinned \"\(item.name)\" to Quick Access"))
+        if let validGroupID, let groupName = favoriteGroups.first(where: { $0.id == validGroupID })?.name {
+            showToast(t("已固定「\(item.name)」到分组「\(groupName)」", "Pinned \"\(item.name)\" to group \"\(groupName)\""))
+        } else {
+            showToast(t("已固定「\(item.name)」到快速访问", "Pinned \"\(item.name)\" to Quick Access"))
+        }
     }
 
     public func moveFavorite(fromID: String, toID: String) {
         guard fromID != toID,
               let fromIndex = favorites.firstIndex(where: { $0.id == fromID }),
               let toIndex = favorites.firstIndex(where: { $0.id == toID }) else { return }
-        let moved = favorites.remove(at: fromIndex)
+        let previousGroupID = favorites[fromIndex].groupID
+        let targetGroupID = favorites[toIndex].groupID
+        var moved = favorites.remove(at: fromIndex)
+        moved.groupID = targetGroupID
+        if previousGroupID != targetGroupID, targetGroupID != nil {
+            let targetColor = favoriteGroupColor(for: targetGroupID)
+            if targetColor != .default {
+                moved.iconColor = targetColor
+            }
+        }
         favorites.insert(moved, at: toIndex)
         saveFavorites()
     }
 
     public func moveFavoriteToEnd(fromID: String) {
-        guard let fromIndex = favorites.firstIndex(where: { $0.id == fromID }),
-              fromIndex != favorites.count - 1 else { return }
-        let moved = favorites.remove(at: fromIndex)
-        favorites.append(moved)
+        guard let fromIndex = favorites.firstIndex(where: { $0.id == fromID }) else { return }
+        var moved = favorites.remove(at: fromIndex)
+        moved.groupID = nil
+        if let lastUngrouped = favorites.lastIndex(where: { $0.groupID == nil }) {
+            favorites.insert(moved, at: lastUngrouped + 1)
+        } else {
+            favorites.insert(moved, at: 0)
+        }
         saveFavorites()
     }
 
-    public func renameFavorite(_ favorite: FavoriteLocation, to rawName: String, color: FavoriteColor? = nil) {
+    public func moveFavorite(fromID: String, toGroupID: String?, silent: Bool = false) {
+        guard let fromIndex = favorites.firstIndex(where: { $0.id == fromID }) else { return }
+        if let toGroupID, !favoriteGroups.contains(where: { $0.id == toGroupID }) { return }
+        let changedGroup = favorites[fromIndex].groupID != toGroupID
+        var moved = favorites.remove(at: fromIndex)
+        moved.groupID = toGroupID
+        if changedGroup, let toGroupID {
+            let targetColor = favoriteGroupColor(for: toGroupID)
+            if targetColor != .default {
+                moved.iconColor = targetColor
+            }
+        }
+        if let toGroupID {
+            if let lastInGroup = favorites.lastIndex(where: { $0.groupID == toGroupID }) {
+                favorites.insert(moved, at: lastInGroup + 1)
+            } else {
+                favorites.append(moved)
+            }
+            if let gIdx = favoriteGroups.firstIndex(where: { $0.id == toGroupID }), favoriteGroups[gIdx].isCollapsed {
+                favoriteGroups[gIdx].isCollapsed = false
+                saveFavoriteGroups()
+            }
+        } else {
+            if let lastUngrouped = favorites.lastIndex(where: { $0.groupID == nil }) {
+                favorites.insert(moved, at: lastUngrouped + 1)
+            } else {
+                favorites.insert(moved, at: 0)
+            }
+        }
+        saveFavorites()
+        if !silent && changedGroup {
+            if let toGroupID, let groupName = favoriteGroups.first(where: { $0.id == toGroupID })?.name {
+                showToast(t("已移入分组「\(groupName)」", "Moved to group \"\(groupName)\""))
+            } else {
+                showToast(t("已移至顶层（未分组）", "Moved to top level (Ungrouped)"))
+            }
+        }
+    }
+
+    public func renameFavorite(
+        _ favorite: FavoriteLocation,
+        to rawName: String,
+        color: FavoriteColor? = nil,
+        groupID: String?? = nil
+    ) {
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             showToast(t("名称不能为空", "Name cannot be empty"), isError: true)
@@ -2471,12 +2641,156 @@ public final class WorkspaceStore: ObservableObject {
             favorites[idx].name = trimmed
             favorites[idx].hasCustomName = true
         }
+        let previousColor = favorites[idx].iconColor
         if let color {
             favorites[idx].iconColor = color
+        }
+        if case .some(let newGroupID) = groupID {
+            let validGroupID = newGroupID.flatMap { gid in
+                favoriteGroups.contains(where: { $0.id == gid }) ? gid : nil
+            }
+            if favorites[idx].groupID != validGroupID {
+                favorites[idx].groupID = validGroupID
+                if let validGroupID {
+                    let targetColor = favoriteGroupColor(for: validGroupID)
+                    let userPickedExplicitColor = (color != nil && (color != previousColor || previousColor != .default))
+                    if !userPickedExplicitColor && targetColor != .default {
+                        favorites[idx].iconColor = targetColor
+                    }
+                    if let gIdx = favoriteGroups.firstIndex(where: { $0.id == validGroupID }),
+                       favoriteGroups[gIdx].isCollapsed {
+                        favoriteGroups[gIdx].isCollapsed = false
+                        saveFavoriteGroups()
+                    }
+                }
+            }
         }
         renameFavoriteTarget = nil
         saveFavorites()
         showToast(t("已更新快捷项「\(trimmed)」", "Updated shortcut \"\(trimmed)\""))
+    }
+
+    // MARK: - 快速访问分组管理
+
+    public func openNewFavoriteGroupSheet(initialMemberFavoriteID: String? = nil) {
+        favoriteGroupEditor = FavoriteGroupEditorContext(
+            editingGroup: nil,
+            initialMemberFavoriteID: initialMemberFavoriteID
+        )
+    }
+
+    public func openEditFavoriteGroupSheet(_ group: FavoriteGroup) {
+        favoriteGroupEditor = FavoriteGroupEditorContext(
+            editingGroup: group,
+            initialMemberFavoriteID: nil
+        )
+    }
+
+    public func saveFavoriteGroup(
+        editingID: String?,
+        name rawName: String,
+        color: FavoriteColor,
+        initialMemberFavoriteID: String? = nil
+    ) {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            showToast(t("分组名称不能为空", "Group name cannot be empty"), isError: true)
+            return
+        }
+
+        if let editingID, let idx = favoriteGroups.firstIndex(where: { $0.id == editingID }) {
+            let oldColor = favoriteGroups[idx].color
+            favoriteGroups[idx].name = trimmed
+            favoriteGroups[idx].color = color
+            favoriteGroupEditor = nil
+            saveFavoriteGroups()
+            syncGroupMemberColors(groupID: editingID, oldColor: oldColor, newColor: color)
+            showToast(t("已更新分组「\(trimmed)」", "Updated group \"\(trimmed)\""))
+            return
+        }
+
+        let newGroup = FavoriteGroup(name: trimmed, color: color, isCollapsed: false)
+        favoriteGroups.append(newGroup)
+        saveFavoriteGroups()
+        favoriteGroupEditor = nil
+
+        if let memberID = initialMemberFavoriteID {
+            moveFavorite(fromID: memberID, toGroupID: newGroup.id, silent: true)
+            showToast(t("已创建分组「\(trimmed)」并移入快捷项", "Created group \"\(trimmed)\" and moved shortcut"))
+        } else {
+            showToast(t("已创建分组「\(trimmed)」", "Created group \"\(trimmed)\""))
+        }
+    }
+
+    public func setFavoriteGroupColor(_ group: FavoriteGroup, color: FavoriteColor) {
+        guard let idx = favoriteGroups.firstIndex(where: { $0.id == group.id }) else { return }
+        let oldColor = favoriteGroups[idx].color
+        favoriteGroups[idx].color = color
+        saveFavoriteGroups()
+        syncGroupMemberColors(groupID: group.id, oldColor: oldColor, newColor: color)
+    }
+
+    /// 当分组颜色变更时，让组内未单独改色（仍为默认色或沿用旧分组色）的成员自动同步新分组颜色
+    private func syncGroupMemberColors(groupID: String, oldColor: FavoriteColor, newColor: FavoriteColor) {
+        var updated = false
+        for i in favorites.indices where favorites[i].groupID == groupID {
+            let shouldSyncDefault = (favorites[i].iconColor == .default && newColor != .default)
+            let shouldSyncOldGroupColor = (oldColor != newColor && favorites[i].iconColor == oldColor)
+            if shouldSyncDefault || shouldSyncOldGroupColor {
+                favorites[i].iconColor = newColor
+                updated = true
+            }
+        }
+        if updated {
+            saveFavorites()
+        }
+    }
+
+    public func toggleFavoriteGroupCollapsed(_ group: FavoriteGroup) {
+        guard let idx = favoriteGroups.firstIndex(where: { $0.id == group.id }) else { return }
+        favoriteGroups[idx].isCollapsed.toggle()
+        saveFavoriteGroups()
+    }
+
+    public func setAllFavoriteGroupsCollapsed(_ collapsed: Bool) {
+        guard !favoriteGroups.isEmpty else { return }
+        for idx in favoriteGroups.indices {
+            favoriteGroups[idx].isCollapsed = collapsed
+        }
+        saveFavoriteGroups()
+    }
+
+    public func moveFavoriteGroup(fromID: String, toID: String) {
+        guard fromID != toID,
+              let fromIndex = favoriteGroups.firstIndex(where: { $0.id == fromID }),
+              let toIndex = favoriteGroups.firstIndex(where: { $0.id == toID }) else { return }
+        let moved = favoriteGroups.remove(at: fromIndex)
+        favoriteGroups.insert(moved, at: toIndex)
+        saveFavoriteGroups()
+    }
+
+    public func moveFavoriteGroupToEnd(fromID: String) {
+        guard let fromIndex = favoriteGroups.firstIndex(where: { $0.id == fromID }),
+              fromIndex != favoriteGroups.count - 1 else { return }
+        let moved = favoriteGroups.remove(at: fromIndex)
+        favoriteGroups.append(moved)
+        saveFavoriteGroups()
+    }
+
+    public func deleteFavoriteGroup(_ group: FavoriteGroup) {
+        for idx in favorites.indices where favorites[idx].groupID == group.id {
+            favorites[idx].groupID = nil
+        }
+        favoriteGroups.removeAll(where: { $0.id == group.id })
+        saveFavorites()
+        saveFavoriteGroups()
+        showToast(t("已删除分组「\(group.name)」（组内快捷项已保留在顶层）", "Deleted group \"\(group.name)\" (shortcuts kept at top level)"))
+    }
+
+    public func saveFavoriteGroups() {
+        if let data = try? JSONEncoder().encode(favoriteGroups) {
+            UserDefaults.standard.set(data, forKey: favoriteGroupsKey)
+        }
     }
 
     public func setFavoriteColor(_ favorite: FavoriteLocation, color: FavoriteColor) {
@@ -2493,7 +2807,9 @@ public final class WorkspaceStore: ObservableObject {
 
     public func resetDefaultFavorites() {
         favorites = defaultFavoritesList()
+        favoriteGroups = []
         saveFavorites()
+        saveFavoriteGroups()
         showToast("Restored default Quick Access items")
     }
 
@@ -2524,12 +2840,38 @@ public final class WorkspaceStore: ObservableObject {
 
     private func loadFavorites() {
         let fm = FileManager.default
+        if let groupData = UserDefaults.standard.data(forKey: favoriteGroupsKey),
+           let savedGroups = try? JSONDecoder().decode([FavoriteGroup].self, from: groupData) {
+            favoriteGroups = savedGroups
+        } else {
+            favoriteGroups = []
+        }
+        let groupColorByID = Dictionary(uniqueKeysWithValues: favoriteGroups.map { ($0.id, $0.color) })
+
         if let data = UserDefaults.standard.data(forKey: orderedFavoritesKey),
            let saved = try? JSONDecoder().decode([FavoriteLocation].self, from: data),
            !saved.isEmpty {
-            favorites = saved.filter { fav in
+            var inheritedAnyColor = false
+            favorites = saved.compactMap { fav in
                 var isDir: ObjCBool = false
-                return fm.fileExists(atPath: fav.url.path, isDirectory: &isDir) && isDir.boolValue
+                guard fm.fileExists(atPath: fav.url.path, isDirectory: &isDir) && isDir.boolValue else {
+                    return nil
+                }
+                var sanitized = fav
+                if let gid = sanitized.groupID {
+                    if let groupColor = groupColorByID[gid] {
+                        if sanitized.iconColor == .default && groupColor != .default {
+                            sanitized.iconColor = groupColor
+                            inheritedAnyColor = true
+                        }
+                    } else {
+                        sanitized.groupID = nil
+                    }
+                }
+                return sanitized
+            }
+            if inheritedAnyColor {
+                saveFavorites()
             }
             return
         }
@@ -2540,7 +2882,17 @@ public final class WorkspaceStore: ObservableObject {
             for fav in saved where !list.contains(where: { $0.url == fav.url }) {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: fav.url.path, isDirectory: &isDir), isDir.boolValue {
-                    list.append(fav)
+                    var sanitized = fav
+                    if let gid = sanitized.groupID {
+                        if let groupColor = groupColorByID[gid] {
+                            if sanitized.iconColor == .default && groupColor != .default {
+                                sanitized.iconColor = groupColor
+                            }
+                        } else {
+                            sanitized.groupID = nil
+                        }
+                    }
+                    list.append(sanitized)
                 }
             }
         }

@@ -456,7 +456,7 @@ public final class QuickLookCoordinator: NSObject, QLPreviewPanelDataSource, QLP
     nonisolated public func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {
         MainActor.assumeIsolated {
             guard event.type == .keyDown else { return false }
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
             guard flags.isEmpty else { return false }
 
             switch event.keyCode {
@@ -520,6 +520,7 @@ public final class KeyboardEventMonitor {
         // 弹窗打开或处于设置窗口时不拦截
         if store.renameTarget != nil
             || store.renameFavoriteTarget != nil
+            || store.favoriteGroupEditor != nil
             || store.batchRenameItems != nil
             || store.pendingConflict != nil
             || store.isShowingNewFolderSheet {
@@ -532,7 +533,8 @@ public final class KeyboardEventMonitor {
             return event
         }
 
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // 仅保留四大快捷键修饰键，忽略 .numericPad / .function / .capsLock，避免数字小键盘回车、F 功能键与方向键被误判为带修饰键
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let keyCode = event.keyCode
 
         // Space (49): 原生 Quick Look 预览（强制保留）
@@ -551,8 +553,12 @@ public final class KeyboardEventMonitor {
             return event
         }
 
-        // Return (36) / Enter (76): 默认直接重命名（遵循用户要求与 macOS 访达习惯）
-        if (keyCode == 36 || keyCode == 76) && flags.isEmpty {
+        // Return (36) / 外接键盘数字区 Enter (76, \u{03}): 默认直接重命名（遵循用户要求与 macOS 访达习惯）
+        let isReturnOrEnter = keyCode == 36
+            || keyCode == 76
+            || event.charactersIgnoringModifiers == "\r"
+            || event.charactersIgnoringModifiers == "\u{03}"
+        if isReturnOrEnter && flags.isEmpty {
             if !store.activeTab.selectedIDs.isEmpty {
                 switch store.preferences.returnKeyBehavior {
                 case .rename:

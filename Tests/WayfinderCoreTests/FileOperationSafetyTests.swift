@@ -616,14 +616,14 @@ final class FileOperationSafetyTests: XCTestCase {
                 recordedOps += 1
             case 2 where !allFiles.isEmpty: // copy across A <-> B
                 let pick = allFiles[rng.nextInt(allFiles.count)]
-                let dst = pick.deletingLastPathComponent().standardizedFileURL == dirA.standardizedFileURL ? dirB : dirA
+                let dst = pick.deletingLastPathComponent().standardizedFileURL.path == dirA.standardizedFileURL.path ? dirB : dirA
                 if let created = try service.copyItem(pick, to: dst, resolution: .keepBoth) {
                     stack.record(.copy(createdURLs: [created]))
                     recordedOps += 1
                 }
             case 3 where !allFiles.isEmpty: // move across A <-> B
                 let pick = allFiles[rng.nextInt(allFiles.count)]
-                let dst = pick.deletingLastPathComponent().standardizedFileURL == dirA.standardizedFileURL ? dirB : dirA
+                let dst = pick.deletingLastPathComponent().standardizedFileURL.path == dirA.standardizedFileURL.path ? dirB : dirA
                 if let moved = try service.moveItem(pick, to: dst, resolution: .keepBoth) {
                     stack.record(.move(pairs: [(fromURL: pick, toURL: moved)]))
                     recordedOps += 1
@@ -656,5 +656,56 @@ final class FileOperationSafetyTests: XCTestCase {
             _ = try stack.redo(using: service)
         }
         XCTAssertEqual(try snapshotHashes(in: workRoot), finalSnapshot)
+    }
+
+    func testSameDirectoryCopyAndDuplicateAppendCopySuffixWithoutConflict() throws {
+        let dir = try service.createFolder(named: "same_dir_copy", in: sandboxURL)
+        let otherDir = try service.createFolder(named: "other_dir", in: sandboxURL)
+
+        // 1) 普通带扩展名文件同目录复制：不报冲突，依次生成 _副本 / _副本2，对 _副本 再次复制生成 _副本3（不叠加 _副本_副本）
+        let doc = dir.appendingPathComponent("02_Full_Manuscript_MultiOmics_Biochar.docx")
+        try Data("manuscript-v1".utf8).write(to: doc)
+        XCTAssertNil(service.detectConflict(source: doc, destinationDirectory: dir, isMove: false))
+
+        let copy1 = try XCTUnwrap(service.copyItem(doc, to: dir))
+        XCTAssertEqual(copy1.lastPathComponent, "02_Full_Manuscript_MultiOmics_Biochar_副本.docx")
+        XCTAssertEqual(try String(contentsOf: copy1, encoding: .utf8), "manuscript-v1")
+        XCTAssertEqual(try String(contentsOf: doc, encoding: .utf8), "manuscript-v1")
+
+        let copy2 = try XCTUnwrap(service.copyItem(doc, to: dir))
+        XCTAssertEqual(copy2.lastPathComponent, "02_Full_Manuscript_MultiOmics_Biochar_副本2.docx")
+
+        let copy3 = try XCTUnwrap(service.copyItem(copy1, to: dir))
+        XCTAssertEqual(copy3.lastPathComponent, "02_Full_Manuscript_MultiOmics_Biochar_副本3.docx")
+
+        // 2) 含小数点的普通文件夹同目录复制：不破坏文件夹名中的 `.`
+        let folder = try service.createFolder(named: "v1.0_data", in: dir)
+        try Data("inside".utf8).write(to: folder.appendingPathComponent("note.txt"))
+        XCTAssertNil(service.detectConflict(source: folder, destinationDirectory: dir, isMove: false))
+
+        let folderCopy1 = try XCTUnwrap(service.copyItem(folder, to: dir))
+        XCTAssertEqual(folderCopy1.lastPathComponent, "v1.0_data_副本")
+        XCTAssertEqual(try String(contentsOf: folderCopy1.appendingPathComponent("note.txt"), encoding: .utf8), "inside")
+
+        let folderCopy2 = try XCTUnwrap(service.copyItem(folder, to: dir))
+        XCTAssertEqual(folderCopy2.lastPathComponent, "v1.0_data_副本2")
+
+        // 3) 无扩展名隐藏文件同目录复制
+        let hidden = dir.appendingPathComponent(".gitignore")
+        try Data("build/\n".utf8).write(to: hidden)
+        let hiddenCopy1 = try XCTUnwrap(service.copyItem(hidden, to: dir))
+        XCTAssertEqual(hiddenCopy1.lastPathComponent, ".gitignore_副本")
+        let hiddenCopy2 = try XCTUnwrap(service.copyItem(hidden, to: dir))
+        XCTAssertEqual(hiddenCopy2.lastPathComponent, ".gitignore_副本2")
+
+        // 4) 创建副本 (duplicateItemsBatch) 保持一致的 _副本 编号规则
+        let dupBatch = service.duplicateItemsBatch([doc])
+        XCTAssertTrue(dupBatch.failed.isEmpty)
+        XCTAssertEqual(dupBatch.succeeded.first?.lastPathComponent, "02_Full_Manuscript_MultiOmics_Biochar_副本4.docx")
+
+        // 5) 跨目录同名文件复制仍须触发冲突检测
+        let otherDoc = otherDir.appendingPathComponent(doc.lastPathComponent)
+        try Data("other-version".utf8).write(to: otherDoc)
+        XCTAssertNotNil(service.detectConflict(source: doc, destinationDirectory: otherDir, isMove: false))
     }
 }

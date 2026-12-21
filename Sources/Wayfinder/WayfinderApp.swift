@@ -369,9 +369,27 @@ struct MainWorkspaceView: View {
         .sheet(item: $store.renameFavoriteTarget) { fav in
             RenameFavoriteSheetView(
                 favorite: fav,
+                groups: store.favoriteGroups,
                 lang: store.lang,
-                onCommit: { newName, color in store.renameFavorite(fav, to: newName, color: color) },
+                onCommit: { newName, color, groupID in
+                    store.renameFavorite(fav, to: newName, color: color, groupID: .some(groupID))
+                },
                 onCancel: { store.renameFavoriteTarget = nil }
+            )
+        }
+        .sheet(item: $store.favoriteGroupEditor) { ctx in
+            FavoriteGroupSheetView(
+                editingGroup: ctx.editingGroup,
+                lang: store.lang,
+                onCommit: { name, color in
+                    store.saveFavoriteGroup(
+                        editingID: ctx.editingGroup?.id,
+                        name: name,
+                        color: color,
+                        initialMemberFavoriteID: ctx.initialMemberFavoriteID
+                    )
+                },
+                onCancel: { store.favoriteGroupEditor = nil }
             )
         }
         .sheet(isPresented: Binding(
